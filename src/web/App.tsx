@@ -62,7 +62,10 @@ export function App() {
   const [refreshingCompare, setRefreshingCompare] = useState<boolean>(false);
   const [compareError, setCompareError] = useState<string | null>(null);
 
-  const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
+  const [selectedSlug, setSelectedSlug] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('repo')?.trim().toLowerCase() || null;
+  });
   const [runs, setRuns] = useState<SyncRun[]>([]);
   const [loadingRuns, setLoadingRuns] = useState<boolean>(false);
   const [runningRuleIds, setRunningRuleIds] = useState<Set<string>>(() => new Set());

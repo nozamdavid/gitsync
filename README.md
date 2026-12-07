@@ -4,6 +4,25 @@
 
 Keep two or more Git server profiles — such as **GitHub**, **Tangled.org**, **Forgejo / Gitea / Codeberg**, and **GitLab** — compared, monitored, and synced from a clean local web workbench.
 
+![GitSync Repository Comparison Matrix (Light)](assets/screenshots/compare-light.png)
+
+<details>
+<summary>More screenshots (Dark Mode, Multi-Server Profiles, Telegram Alerts, Sync Activity)</summary>
+
+#### Dark Mode — Comparison Matrix
+![GitSync Repository Comparison Matrix (Dark)](assets/screenshots/compare-dark.png)
+
+#### Multi-Server Profiles (GitHub, Tangled.org, Forgejo/Gitea, GitLab)
+![GitSync Profiles](assets/screenshots/profiles.png)
+
+#### Telegram Alerts, Drift Monitor & Webhooks
+![GitSync Alerts and Settings](assets/screenshots/settings.png)
+
+#### Sync Activity & Ref-Level Logs
+![GitSync Sync Activity](assets/screenshots/activity.png)
+
+</details>
+
 ## Features
 
 - **Multi-Server Comparison Matrix**: Connect 2, 3, or more git accounts and immediately see repositories that exist on one server but are missing on another, plus branch-level SHA drift across servers (accurately flagging repositories that are simultaneously diverged across two servers and missing on a third).
