@@ -935,6 +935,44 @@ export async function runSyncRule(
     credsB = await executePushes(profileB, credsB, providerB, repoB, profileA, pushesToB);
     credsA = await executePushes(profileA, credsA, providerA, repoA, profileB, pushesToA);
 
+    // Update cached branch refs for A and B immediately so Compare reflects the post-sync state
+    if (!dryRun) {
+      const applyChangesToMap = (
+        base: Map<string, string>,
+        targetProfileId: string
+      ): Array<{ name: string; sha: string }> => {
+        const next = new Map(base);
+        for (const ch of run.changes) {
+          if (ch.toProfileId !== targetProfileId || !ch.ref.startsWith('refs/heads/')) continue;
+          const branch = ch.ref.slice('refs/heads/'.length);
+          if (ch.action === 'created' || ch.action === 'fast_forwarded' || ch.action === 'pushed') {
+            if (ch.newSha) next.set(branch, ch.newSha);
+          } else if (ch.action === 'deleted') {
+            next.delete(branch);
+          }
+        }
+        return Array.from(next.entries())
+          .map(([name, sha]) => ({ name, sha }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+      };
+
+      const updateCachedRepoBranches = (profileId: string, repo: RemoteRepo | null, base: Map<string, string>) => {
+        if (!repo) return;
+        const cached = db.getRepoCache(profileId);
+        if (!cached) return;
+        const updatedBranches = applyChangesToMap(base, profileId);
+        const nextRepos = cached.repos.map((r) =>
+          r.name.toLowerCase() === repo.name.toLowerCase()
+            ? { ...r, branches: updatedBranches }
+            : r
+        );
+        db.saveRepoCache(profileId, nextRepos);
+      };
+
+      updateCachedRepoBranches(profileA.id, repoA, branchesA);
+      updateCachedRepoBranches(profileB.id, repoB, branchesB);
+    }
+
     // Optional one-way default branch alignment
     if (!dryRun && rule.syncDefaultBranch && rule.direction !== 'bidirectional') {
       if (

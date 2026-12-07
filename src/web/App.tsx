@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CompareResponse,
   Profile,
@@ -54,6 +54,9 @@ export function App() {
 
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [selectedProfileIds, setSelectedProfileIds] = useState<string[]>([]);
+  const knownProfileIdsRef = useRef<Set<string>>(new Set());
+  const selectedProfileIdsRef = useRef<string[]>([]);
+  selectedProfileIdsRef.current = selectedProfileIds;
   const [compare, setCompare] = useState<CompareResponse | null>(null);
   const [loadingCompare, setLoadingCompare] = useState<boolean>(true);
   const [refreshingCompare, setRefreshingCompare] = useState<boolean>(false);
@@ -118,12 +121,25 @@ export function App() {
       try {
         const res = await api.listProfiles();
         setProfiles(res.profiles);
-        setSelectedProfileIds((prev) => {
-          const valid = prev.filter((id) => res.profiles.some((p) => p.id === id));
-          if (valid.length > 0) return valid;
-          return res.profiles.map((p) => p.id);
+
+        const prevKnown = knownProfileIdsRef.current;
+        const currentSelected = selectedProfileIdsRef.current;
+        const allIds = res.profiles.map((p) => p.id);
+        const retained = currentSelected.filter((id) => allIds.includes(id));
+        const newlyAdded = allIds.filter((id) => !prevKnown.has(id));
+        const nextSelected =
+          retained.length > 0
+            ? Array.from(new Set([...retained, ...newlyAdded]))
+            : allIds;
+
+        knownProfileIdsRef.current = new Set(allIds);
+        selectedProfileIdsRef.current = nextSelected;
+        setSelectedProfileIds(nextSelected);
+
+        await loadCompare({
+          profileIds: nextSelected.length > 0 ? nextSelected : undefined,
+          refresh,
         });
-        await loadCompare({ refresh });
       } catch (err) {
         setCompareError(err instanceof Error ? err.message : 'Failed to load profiles.');
         setLoadingCompare(false);
