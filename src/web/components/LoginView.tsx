@@ -362,7 +362,7 @@ export function LoginView({
             <span>
               OAuth metadata:{' '}
               <span className="font-mono" style={{ color: 'var(--fg-secondary)' }}>
-                {oauthMode === 'native' ? 'native (loopback)' : 'web'}
+                {oauthMode === 'native' ? 'native (loopback)' : 'web (confidential)'}
               </span>
             </span>
             <a

@@ -15,10 +15,20 @@ export function isSecureRequest(c: Context): boolean {
   const forwardedProto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
   if (forwardedProto === 'https') return true;
   try {
-    return new URL(c.req.url).protocol === 'https:';
+    if (new URL(c.req.url).protocol === 'https:') return true;
   } catch {
-    return false;
+    // ignore
   }
+  const publicUrl = process.env.PUBLIC_URL?.trim();
+  if (publicUrl?.startsWith('https://')) {
+    const host = c.req.header('x-forwarded-host') || c.req.header('host') || '';
+    try {
+      if (host && new URL(publicUrl).host === host) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
 }
 
 export function setSessionCookie(c: Context, sessionId: string, expiresAt: string): void {

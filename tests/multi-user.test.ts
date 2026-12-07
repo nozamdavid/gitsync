@@ -3,7 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
-import { resolveAtprotoOAuthConfig } from '../src/server/auth/atproto-oauth.js';
+import {
+  createAtprotoOAuthManager,
+  DEFAULT_ATPROTO_OAUTH_SCOPE,
+  resolveAtprotoOAuthConfig,
+} from '../src/server/auth/atproto-oauth.js';
 import { SESSION_COOKIE_NAME } from '../src/server/auth/middleware.js';
 import { createDb } from '../src/server/db.js';
 import { createApp } from '../src/server/index.js';
@@ -25,10 +29,16 @@ afterEach(() => {
 });
 
 describe('ATProto OAuth client metadata config', () => {
-  it('defaults to native loopback client metadata when PUBLIC_URL is not set', () => {
+  it('defaults to native loopback client metadata with granular Tangled scopes when PUBLIC_URL is not set', () => {
     const cfg = resolveAtprotoOAuthConfig({ port: 4170, publicUrl: '', mode: '' });
     expect(cfg.mode).toBe('native');
     expect(cfg.callbackUrl).toBe('http://127.0.0.1:4170/api/auth/atproto/callback');
+    expect(cfg.scope).toBe(DEFAULT_ATPROTO_OAUTH_SCOPE);
+    expect(cfg.scope).toContain('repo:org.tangled.repo.declaration');
+    expect(cfg.scope).toContain('repo:org.tangled.key.sshKey');
+    expect(cfg.scope).toContain('rpc:org.tangled.repo.createRepo?aud=*');
+    expect(cfg.scope).toContain('rpc:org.tangled.git.receivePack?aud=*');
+    expect(cfg.scope).toContain('rpc:org.tangled.git.setDefaultBranch?aud=*');
     expect(cfg.clientMetadata.application_type).toBe('native');
     expect(cfg.clientMetadata.token_endpoint_auth_method).toBe('none');
     expect(cfg.clientMetadata.dpop_bound_access_tokens).toBe(true);
@@ -37,7 +47,7 @@ describe('ATProto OAuth client metadata config', () => {
     ]);
   });
 
-  it('switches cleanly to web client metadata when PUBLIC_URL is configured', () => {
+  it('switches cleanly to confidential web client metadata with JWKS when PUBLIC_URL is configured', async () => {
     const cfg = resolveAtprotoOAuthConfig({
       port: 4170,
       publicUrl: 'https://gitsync.example.com/',
@@ -49,6 +59,37 @@ describe('ATProto OAuth client metadata config', () => {
     expect(cfg.clientMetadata.client_id).toBe(
       'https://gitsync.example.com/oauth/client-metadata.json'
     );
+    expect(cfg.clientMetadata.token_endpoint_auth_method).toBe('private_key_jwt');
+    expect(cfg.clientMetadata.token_endpoint_auth_signing_alg).toBe('ES256');
+    expect(cfg.clientMetadata.jwks_uri).toBe('https://gitsync.example.com/oauth/jwks.json');
+
+    // Verify /oauth/jwks.json serves public-only EC JWK and persists across manager reloads
+    const tmpDir = makeTempDir();
+    const db = createDb(tmpDir);
+    try {
+      const oauth = createAtprotoOAuthManager(db, {
+        publicUrl: 'https://gitsync.example.com',
+        mode: 'web',
+      });
+      const app = createApp(db, { oauth });
+      const res = await app.request('/oauth/jwks.json');
+      expect(res.status).toBe(200);
+      const jwks = (await res.json()) as { keys: Array<Record<string, unknown>> };
+      expect(jwks.keys).toHaveLength(1);
+      expect(jwks.keys[0].kty).toBe('EC');
+      expect(jwks.keys[0].crv).toBe('P-256');
+      expect(jwks.keys[0].d).toBeUndefined();
+
+      // Reload manager with same DB: must reuse the exact same JWK
+      const oauth2 = createAtprotoOAuthManager(db, {
+        publicUrl: 'https://gitsync.example.com',
+        mode: 'web',
+      });
+      const jwks2 = await oauth2.getJwks();
+      expect(jwks2.keys[0].x).toBe(jwks.keys[0].x);
+    } finally {
+      db.close();
+    }
   });
 
   it('honors forced native mode even when PUBLIC_URL is present', () => {

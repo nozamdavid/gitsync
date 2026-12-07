@@ -126,9 +126,16 @@ export function ensureUserTangledProfile(
 export function createAuthRouter(db: Db, oauth: AtprotoOAuthManager): Hono {
   const app = new Hono();
 
-  // Public ATProto OAuth client metadata document (used in web mode and inspectable in native mode)
+  // Public ATProto OAuth client metadata document & JWKS (for confidential private_key_jwt)
   app.get('/oauth/client-metadata.json', (c) => {
+    c.header('Cache-Control', 'public, max-age=300');
     return c.json(oauth.config.clientMetadata);
+  });
+
+  app.get('/oauth/jwks.json', async (c) => {
+    c.header('Cache-Control', 'public, max-age=300');
+    const jwks = await oauth.getJwks();
+    return c.json(jwks);
   });
 
   app.get('/api/auth/me', (c) => {

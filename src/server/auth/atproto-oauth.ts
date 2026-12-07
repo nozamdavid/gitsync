@@ -1,6 +1,7 @@
 import {
   atprotoLoopbackClientMetadata,
   buildAtprotoLoopbackClientId,
+  JoseKey,
   NodeOAuthClient,
   type NodeOAuthClientOptions,
   type NodeSavedSession,
@@ -21,6 +22,7 @@ export interface AtprotoOAuthConfig {
 export interface AtprotoOAuthManager {
   readonly config: AtprotoOAuthConfig;
   getClient(): Promise<NodeOAuthClient>;
+  getJwks(): Promise<{ keys: Record<string, unknown>[] }>;
   authorize(handleOrDid: string): Promise<{ url: string }>;
   callback(params: URLSearchParams): Promise<{
     did: string;
@@ -32,7 +34,27 @@ export interface AtprotoOAuthManager {
   revokeSession(did: string): Promise<void>;
 }
 
-const DEFAULT_SCOPE = 'atproto transition:generic';
+/**
+ * Granular ATProto OAuth scopes covering only what GitSync actually needs:
+ * - `atproto`: base identity & DID verification
+ * - `repo:org.tangled.repo.declaration`: publish Tangled repo declarations on PDS
+ * - `repo:org.tangled.key.sshKey`: register SSH public keys on PDS
+ * - `rpc:org.tangled.repo.createRepo?aud=*`: mint service-auth JWTs to create repos on any Knot
+ * - `rpc:org.tangled.git.receivePack?aud=*`: mint service-auth JWTs for HTTPS git pushes to any Knot
+ * - `rpc:org.tangled.git.setDefaultBranch?aud=*`: mint service-auth JWTs to update default branch on any Knot
+ */
+export const DEFAULT_ATPROTO_OAUTH_SCOPE = [
+  'atproto',
+  'repo:org.tangled.repo.declaration',
+  'repo:org.tangled.key.sshKey',
+  'rpc:org.tangled.repo.createRepo?aud=*',
+  'rpc:org.tangled.git.receivePack?aud=*',
+  'rpc:org.tangled.git.setDefaultBranch?aud=*',
+].join(' ');
+
+const SYSTEM_SETTINGS_USER_ID = '__system__';
+const OAUTH_JWK_SETTING_KEY = 'atproto_oauth_private_jwk';
+const OAUTH_KEY_ID = 'gitsync-oauth-1';
 
 function isHttpsUrl(url: string): url is `https://${string}` {
   return url.startsWith('https://');
@@ -48,9 +70,10 @@ export function resolveAtprotoOAuthConfig(options?: {
   const publicUrl = (options?.publicUrl ?? process.env.PUBLIC_URL ?? '').trim().replace(/\/+$/, '');
   const rawMode = (options?.mode ?? process.env.ATPROTO_OAUTH_MODE ?? '').trim().toLowerCase();
   const scope =
-    (options?.scope ?? process.env.ATPROTO_OAUTH_SCOPE ?? DEFAULT_SCOPE).trim() || DEFAULT_SCOPE;
+    (options?.scope ?? process.env.ATPROTO_OAUTH_SCOPE ?? DEFAULT_ATPROTO_OAUTH_SCOPE).trim() ||
+    DEFAULT_ATPROTO_OAUTH_SCOPE;
 
-  // Default to native loopback mode unless an HTTPS PUBLIC_URL is configured and mode isn't forced to native.
+  // Use confidential web OAuth whenever an HTTPS PUBLIC_URL is configured (unless forced to native).
   const canUseWeb = isHttpsUrl(publicUrl);
   const mode: 'native' | 'web' =
     rawMode === 'web' && canUseWeb
@@ -61,16 +84,21 @@ export function resolveAtprotoOAuthConfig(options?: {
 
   if (mode === 'web' && isHttpsUrl(publicUrl)) {
     const callbackUrl: `https://${string}` = `${publicUrl}/api/auth/atproto/callback`;
+    const jwksUri: `https://${string}` = `${publicUrl}/oauth/jwks.json`;
+    const logoUri: `https://${string}` = `${publicUrl}/assets/icon.svg`;
     const clientMetadata: AtprotoClientMetadata = {
       client_id: `${publicUrl}/oauth/client-metadata.json`,
       client_name: 'GitSync',
       client_uri: publicUrl,
+      logo_uri: logoUri,
       redirect_uris: [callbackUrl],
       scope,
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
       application_type: 'web',
-      token_endpoint_auth_method: 'none',
+      token_endpoint_auth_method: 'private_key_jwt',
+      token_endpoint_auth_signing_alg: 'ES256',
+      jwks_uri: jwksUri,
       dpop_bound_access_tokens: true,
     };
     return { mode, callbackUrl, scope, clientMetadata };
@@ -93,6 +121,39 @@ export function resolveAtprotoOAuthConfig(options?: {
     scope,
     clientMetadata,
   };
+}
+
+/** Load or generate a persistent ES256 private JWK stored encrypted in SQLite. */
+async function loadOrCreateClientKey(db: Db): Promise<JoseKey> {
+  const envJwk = process.env.ATPROTO_OAUTH_PRIVATE_JWK?.trim();
+  if (envJwk) {
+    return JoseKey.fromImportable(envJwk);
+  }
+
+  const stored = db.getSetting<Record<string, unknown>>(
+    OAUTH_JWK_SETTING_KEY,
+    SYSTEM_SETTINGS_USER_ID
+  );
+  if (stored && typeof stored === 'object' && stored.kty) {
+    try {
+      return await JoseKey.fromImportable(stored as Parameters<typeof JoseKey.fromImportable>[0]);
+    } catch {
+      // Regenerate below if stored key is unreadable
+    }
+  }
+
+  const generated = await JoseKey.generate(['ES256'], OAUTH_KEY_ID);
+  const privateJwk = generated.privateJwk;
+  if (!privateJwk) {
+    throw new Error('Failed to export generated ES256 private JWK');
+  }
+  db.setSetting(
+    OAUTH_JWK_SETTING_KEY,
+    privateJwk as unknown as Record<string, unknown>,
+    true,
+    SYSTEM_SETTINGS_USER_ID
+  );
+  return generated;
 }
 
 /** Simple in-process mutex per key to avoid concurrent DPoP refresh races. */
@@ -134,9 +195,11 @@ export function createAtprotoOAuthManager(
 
   const getClient = (): Promise<NodeOAuthClient> => {
     if (!clientPromise) {
-      clientPromise = Promise.resolve(
-        new NodeOAuthClient({
+      clientPromise = (async () => {
+        const keyset = config.mode === 'web' ? [await loadOrCreateClientKey(db)] : undefined;
+        return new NodeOAuthClient({
           clientMetadata: config.clientMetadata,
+          ...(keyset ? { keyset } : {}),
           requestLock,
           stateStore: {
             async get(key: string): Promise<NodeSavedState | undefined> {
@@ -160,10 +223,21 @@ export function createAtprotoOAuthManager(
               db.deleteOAuthSession(sub);
             },
           },
-        })
-      );
+        });
+      })();
     }
     return clientPromise;
+  };
+
+  const getJwks = async (): Promise<{ keys: Record<string, unknown>[] }> => {
+    if (config.mode !== 'web') {
+      return { keys: [] };
+    }
+    const client = await getClient();
+    const jwks = client.jwks;
+    return {
+      keys: (jwks?.keys ?? []) as unknown as Record<string, unknown>[],
+    };
   };
 
   const authorize = async (handleOrDid: string): Promise<{ url: string }> => {
@@ -225,6 +299,7 @@ export function createAtprotoOAuthManager(
   return {
     config,
     getClient,
+    getJwks,
     authorize,
     callback,
     fetchPds,

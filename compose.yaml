@@ -1,0 +1,23 @@
+services:
+  gitsync:
+    build: .
+    image: gitsync:latest
+    container_name: gitsync
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-4170}:4170"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "4170"
+      GITSYNC_DATA_DIR: /data
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      ATPROTO_OAUTH_MODE: ${ATPROTO_OAUTH_MODE:-web}
+      ATPROTO_OAUTH_SCOPE: ${ATPROTO_OAUTH_SCOPE:-}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - gitsync-data:/data
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  gitsync-data:
