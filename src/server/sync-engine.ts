@@ -137,6 +137,12 @@ export async function runGit(
 
   if (auth?.sshKeyPath) {
     env.GIT_SSH_COMMAND = `ssh -i ${shellQuoteSingle(auth.sshKeyPath)} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new`;
+  } else if (auth?.remoteUrl && /^(git@|ssh:\/\/)/.test(auth.remoteUrl)) {
+    env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new';
+  }
+
+  if (auth?.remoteUrl && /^https?:\/\//i.test(auth.remoteUrl)) {
+    fullArgs.push('-c', 'http.postBuffer=524288000');
   }
 
   fullArgs.push(...args);
@@ -902,11 +908,36 @@ export async function runSyncRule(
       const nextCreds = persistCreds(targetProfile.id, targetCreds, pushAuthRes.updatedCredentials);
 
       log(`Pushing ${pushes.length} ref(s) to ${targetProfile.name} (${targetRepo.fullName})…`, true);
-      const pushRes = await runGit(
+      let pushRes = await runGit(
         repoDir,
         ['push', pushAuthRes.auth.remoteUrl, ...pushes.map((p) => p.refspec)],
         pushAuthRes.auth
       );
+
+      // Automatic fallback to SSH when an HTTPS reverse proxy rejects a large packfile (HTTP 413)
+      const isHttp413 =
+        pushRes.exitCode !== 0 &&
+        targetProfile.transport === 'https' &&
+        Boolean(targetRepo.cloneUrlSsh) &&
+        /http 413|error:\s*413|payload too large/i.test(pushRes.stderr);
+
+      if (isHttp413) {
+        log(
+          `HTTPS push hit HTTP 413 (payload too large) — retrying automatically over SSH (${targetRepo.cloneUrlSsh})…`,
+          true
+        );
+        const sshAuthRes = await targetProvider.getGitTransportAuth(
+          { ...targetProfile, transport: 'ssh' },
+          nextCreds,
+          targetRepo,
+          'push'
+        );
+        pushRes = await runGit(
+          repoDir,
+          ['push', sshAuthRes.auth.remoteUrl, ...pushes.map((p) => p.refspec)],
+          sshAuthRes.auth
+        );
+      }
 
       if (pushRes.exitCode !== 0) {
         const hint = diagnoseGitError(pushRes.stderr);
