@@ -287,7 +287,119 @@ function RuleDirectionBadge({ rule, profiles }: { rule: SyncRule; profiles: Prof
   );
 }
 
-function ProfileCell({ repo }: { repo: RepoComparisonRow['presence'][string] }) {
+function getUnsyncedProfiles(
+  row: RepoComparisonRow,
+  profiles: Profile[]
+): Map<string, string> {
+  const result = new Map<string, string>();
+  if (!row.hasDiverged) return result;
+
+  const presentIds = profiles
+    .map((p) => p.id)
+    .filter((id) => row.presence[id] !== null && row.presence[id] !== undefined);
+
+  if (presentIds.length < 2) return result;
+
+  // 1. If a one-way rule exists between two present servers whose branches differ, mark the target.
+  for (const rule of row.rules) {
+    if (rule.direction === 'bidirectional') continue;
+    const srcId = rule.direction === 'a_to_b' ? rule.profileAId : rule.profileBId;
+    const dstId = rule.direction === 'a_to_b' ? rule.profileBId : rule.profileAId;
+    if (!row.presence[srcId] || !row.presence[dstId]) continue;
+
+    const differs = row.branchDiffs.some((b) => {
+      if (b.status === 'synced') return false;
+      if (rule.branchScope === 'selected' && !rule.branches.includes(b.branch)) return false;
+      if (rule.branchScope === 'main_only') {
+        const targetBranch = rule.branches[0] || row.presence[srcId]?.defaultBranch || 'main';
+        if (b.branch !== targetBranch) return false;
+      }
+      return b.shas[srcId] !== b.shas[dstId];
+    });
+
+    if (differs) {
+      const srcName = shortProfileLabel(profiles, srcId);
+      result.set(dstId, `Out of sync with ${srcName}`);
+    }
+  }
+
+  if (result.size > 0) return result;
+
+  // 2. Otherwise inspect branch diffs directly (missing branches, minority SHA, or older updatedAt).
+  const missingByProfile = new Map<string, string[]>();
+  const divergedBranches: string[] = [];
+
+  for (const b of row.branchDiffs) {
+    if (b.status === 'missing_some') {
+      for (const pid of presentIds) {
+        if (!b.shas[pid]) {
+          const list = missingByProfile.get(pid) ?? [];
+          list.push(b.branch);
+          missingByProfile.set(pid, list);
+        }
+      }
+    } else if (b.status === 'diverged') {
+      divergedBranches.push(b.branch);
+      const counts = new Map<string, number>();
+      for (const pid of presentIds) {
+        const sha = b.shas[pid];
+        if (sha) counts.set(sha, (counts.get(sha) ?? 0) + 1);
+      }
+      const sorted = Array.from(counts.entries()).sort((a, bCount) => bCount[1] - a[1]);
+      if (sorted.length >= 2 && sorted[0][1] > sorted[1][1]) {
+        const majoritySha = sorted[0][0];
+        for (const pid of presentIds) {
+          if (b.shas[pid] && b.shas[pid] !== majoritySha) {
+            result.set(pid, `Diverged on ${b.branch}`);
+          }
+        }
+      }
+    }
+  }
+
+  for (const [pid, missing] of missingByProfile.entries()) {
+    if (!result.has(pid)) {
+      result.set(pid, `Missing branch${missing.length === 1 ? '' : 'es'}: ${missing.slice(0, 3).join(', ')}`);
+    }
+  }
+
+  // 3. If shared branches diverged with no strict majority (e.g. 2 servers disagree):
+  //    prefer marking the older-updated side if timestamps clearly differ (>60s), else both.
+  if (divergedBranches.length > 0 && result.size === 0) {
+    const withTimes = presentIds
+      .map((pid) => ({
+        pid,
+        ms: row.presence[pid]?.updatedAt ? Date.parse(row.presence[pid]!.updatedAt!) : NaN,
+      }))
+      .filter((x) => Number.isFinite(x.ms));
+
+    const branchLabel = divergedBranches.slice(0, 2).join(', ');
+    if (withTimes.length === presentIds.length) {
+      const newestMs = Math.max(...withTimes.map((x) => x.ms));
+      const older = withTimes.filter((x) => newestMs - x.ms > 60_000);
+      if (older.length > 0 && older.length < presentIds.length) {
+        for (const o of older) {
+          result.set(o.pid, `Behind on ${branchLabel}`);
+        }
+        return result;
+      }
+    }
+
+    for (const pid of presentIds) {
+      result.set(pid, `Diverged on ${branchLabel}`);
+    }
+  }
+
+  return result;
+}
+
+function ProfileCell({
+  repo,
+  unsyncedReason,
+}: {
+  repo: RepoComparisonRow['presence'][string];
+  unsyncedReason?: string;
+}) {
   if (!repo) {
     return (
       <ToneBadge tone="muted" dashed>
@@ -299,11 +411,20 @@ function ProfileCell({ repo }: { repo: RepoComparisonRow['presence'][string] }) 
     <div className="flex items-center gap-1 min-w-0">
       <span
         className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-mono whitespace-nowrap"
-        style={{
-          background: 'var(--bg-muted)',
-          color: 'var(--fg-secondary)',
-          border: '1px solid var(--border)',
-        }}
+        style={
+          unsyncedReason
+            ? {
+                background: 'var(--danger-soft)',
+                color: 'var(--danger)',
+                border: '1px solid var(--danger-border)',
+              }
+            : {
+                background: 'var(--bg-muted)',
+                color: 'var(--fg-secondary)',
+                border: '1px solid var(--border)',
+              }
+        }
+        title={unsyncedReason}
       >
         {repo.defaultBranch || '—'}
       </span>
@@ -1073,6 +1194,7 @@ export function CompareView({
               filteredRows.map((row) => {
                 const enabledRule = row.rules.find((rule) => rule.enabled);
                 const selected = selectedSlugs.has(row.slug);
+                const unsyncedProfiles = getUnsyncedProfiles(row, activeProfiles);
                 return (
                   <tr
                     key={row.slug}
@@ -1123,7 +1245,10 @@ export function CompareView({
                     {/* One column per profile */}
                     {activeProfiles.map((profile) => (
                       <td key={profile.id} className="px-3 py-2.5 min-w-[120px] whitespace-nowrap">
-                        <ProfileCell repo={row.presence[profile.id] ?? null} />
+                        <ProfileCell
+                          repo={row.presence[profile.id] ?? null}
+                          unsyncedReason={unsyncedProfiles.get(profile.id)}
+                        />
                       </td>
                     ))}
 
