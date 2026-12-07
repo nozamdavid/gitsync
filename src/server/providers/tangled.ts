@@ -72,9 +72,23 @@ async function execTg(args: string[]): Promise<string> {
   return stdout.trim();
 }
 
-async function fetchTgCliAccessToken(account?: string): Promise<string> {
-  const args = account ? ['--account', account, 'auth', 'token'] : ['auth', 'token'];
-  const token = await execTg(args);
+async function fetchTgCliAccessToken(account?: string, forceRefresh = false): Promise<string> {
+  const prefix = account ? ['--account', account] : [];
+  const refreshViaStatus = async () => {
+    await execTg([...prefix, 'auth', 'status', '--json']);
+  };
+
+  if (forceRefresh) {
+    await refreshViaStatus();
+  }
+
+  let token = await execTg([...prefix, 'auth', 'token']);
+  if (!token || (!forceRefresh && isJwtExpired(token))) {
+    // `tg auth token` prints the cached JWT without refreshing; `tg auth status` triggers refresh.
+    await refreshViaStatus();
+    token = await execTg([...prefix, 'auth', 'token']);
+  }
+
   if (!token) {
     throw new Error('tg CLI returned an empty access token. Run `tg auth login` on the server.');
   }
@@ -936,11 +950,18 @@ async function getServiceAuthToken(
  *   2. `refreshSession` using the cached `refreshJwt`.
  *   3. `createSession` using the stored app password (`credentials.token`).
  */
+function isExpiredTokenError(err: unknown): boolean {
+  const msg = errorMessage(err).toLowerCase();
+  return msg.includes('expiredtoken') || msg.includes('token has expired');
+}
+
 async function ensureSession(
   profile: IdentityProfile,
-  credentials: ProfileCredentials
+  credentials: ProfileCredentials,
+  options?: { forceRefresh?: boolean }
 ): Promise<TangledSession> {
-  const cachedAccessJwt = credentials.accessJwt;
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const cachedAccessJwt = forceRefresh ? undefined : credentials.accessJwt;
   const cachedRefreshJwt = credentials.refreshJwt;
 
   if (cachedAccessJwt && !isJwtExpired(cachedAccessJwt)) {
@@ -973,7 +994,10 @@ async function ensureSession(
   }
 
   if (credentials.authSource === 'tg-cli') {
-    const freshJwt = await fetchTgCliAccessToken(credentials.tgAccount || identity.did);
+    const freshJwt = await fetchTgCliAccessToken(
+      credentials.tgAccount || identity.did,
+      forceRefresh
+    );
     return {
       accessJwt: freshJwt,
       refreshJwt: undefined,
@@ -1361,6 +1385,24 @@ async function getRepoRefs(
 // Repository creation
 // ---------------------------------------------------------------------------
 
+async function mintServiceAuthWithRetry(
+  profile: IdentityProfile,
+  credentials: ProfileCredentials,
+  session: TangledSession,
+  aud: string,
+  lxm: string
+): Promise<{ serviceJwt: string; session: TangledSession }> {
+  try {
+    const serviceJwt = await getServiceAuthToken(session.pdsUrl, session.accessJwt, aud, lxm);
+    return { serviceJwt, session };
+  } catch (err) {
+    if (!isExpiredTokenError(err)) throw err;
+    const refreshed = await ensureSession(profile, credentials, { forceRefresh: true });
+    const serviceJwt = await getServiceAuthToken(refreshed.pdsUrl, refreshed.accessJwt, aud, lxm);
+    return { serviceJwt, session: refreshed };
+  }
+}
+
 async function createRepo(
   profile: Profile,
   credentials: ProfileCredentials,
@@ -1382,13 +1424,12 @@ async function createRepo(
   const knotUrl = normalizeBaseUrl(profile.knotUrl) || DEFAULT_KNOT_URL;
   const knot = await probeTangledKnot(knotUrl);
 
-  // Step B: obtain a fresh PDS session.
-  const session = await ensureSession(profile, credentials);
-
-  // Step C: mint a service-auth JWT scoped to the knot's createRepo endpoint.
-  const serviceJwt = await getServiceAuthToken(
-    session.pdsUrl,
-    session.accessJwt,
+  // Step B & C: obtain a fresh PDS session and mint a service-auth JWT (auto-retrying on expiry).
+  const initialSession = await ensureSession(profile, credentials);
+  const { serviceJwt, session } = await mintServiceAuthWithRetry(
+    profile,
+    credentials,
+    initialSession,
     knot.did,
     'org.tangled.repo.createRepo'
   );
@@ -1554,10 +1595,11 @@ async function getGitTransportAuth(
     (await resolveRepoKnotUrl(repo.remoteId, profile.knotUrl));
   const knot = await probeTangledKnot(knotUrl);
 
-  const session = await ensureSession(profile, credentials);
-  const serviceJwt = await getServiceAuthToken(
-    session.pdsUrl,
-    session.accessJwt,
+  const initialSession = await ensureSession(profile, credentials);
+  const { serviceJwt, session } = await mintServiceAuthWithRetry(
+    profile,
+    credentials,
+    initialSession,
     knot.did,
     'org.tangled.git.receivePack'
   );
@@ -1814,10 +1856,11 @@ async function setDefaultBranch(
   const repoDid = repo.meta?.repoDid || repo.remoteId;
   const knotUrl = normalizeBaseUrl(repo.meta?.knotUrl || profile.knotUrl) || DEFAULT_KNOT_URL;
   const knot = await probeTangledKnot(knotUrl);
-  const session = await ensureSession(profile, credentials);
-  const serviceJwt = await getServiceAuthToken(
-    session.pdsUrl,
-    session.accessJwt,
+  const initialSession = await ensureSession(profile, credentials);
+  const { serviceJwt, session } = await mintServiceAuthWithRetry(
+    profile,
+    credentials,
+    initialSession,
     knot.did,
     'org.tangled.git.setDefaultBranch'
   );
