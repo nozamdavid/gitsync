@@ -705,13 +705,29 @@ export function createDb(dataDir?: string): Db {
   // ---------- repo cache ----------
 
   const saveRepoCache = (profileId: string, repos: RemoteRepo[]): void => {
+    // Preserve previously cached branch/tag refs when a shallow list refresh omits them.
+    const existing = getRepoCache(profileId);
+    const prevBySlug = new Map<string, RemoteRepo>();
+    for (const r of existing?.repos ?? []) {
+      prevBySlug.set(r.name.toLowerCase(), r);
+    }
+    const merged = repos.map((repo) => {
+      const prev = prevBySlug.get(repo.name.toLowerCase());
+      if (!prev) return repo;
+      return {
+        ...repo,
+        branches: repo.branches !== undefined ? repo.branches : prev.branches,
+        tags: repo.tags !== undefined ? repo.tags : prev.tags,
+      };
+    });
+
     sqlite
       .prepare(
         `INSERT INTO repo_cache (profile_id, repos_json, fetched_at)
          VALUES (?, ?, ?)
          ON CONFLICT (profile_id) DO UPDATE SET repos_json = excluded.repos_json, fetched_at = excluded.fetched_at`
       )
-      .run(profileId, JSON.stringify(repos), now());
+      .run(profileId, JSON.stringify(merged), now());
   };
 
   const getRepoCache = (profileId: string): { repos: RemoteRepo[]; fetchedAt: string } | null => {

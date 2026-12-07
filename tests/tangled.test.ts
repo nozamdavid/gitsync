@@ -96,6 +96,47 @@ describe('Encrypted SQLite DB', () => {
     expect(db.listProfiles()).toHaveLength(1);
     expect(db.listSyncRules()).toHaveLength(0);
 
+    // Shallow repo cache refresh preserves previously cached branch refs
+    db.saveRepoCache(gh.id, [
+      {
+        remoteId: '1',
+        profileId: gh.id,
+        provider: 'github',
+        name: 'demo',
+        fullName: 'alice/demo',
+        description: '',
+        isPrivate: false,
+        isFork: false,
+        isArchived: false,
+        defaultBranch: 'main',
+        cloneUrlHttps: '',
+        cloneUrlSsh: '',
+        webUrl: '',
+        branches: [{ name: 'main', sha: 'abc1234' }],
+      },
+    ]);
+    db.saveRepoCache(gh.id, [
+      {
+        remoteId: '1',
+        profileId: gh.id,
+        provider: 'github',
+        name: 'demo',
+        fullName: 'alice/demo',
+        description: 'updated desc',
+        isPrivate: false,
+        isFork: false,
+        isArchived: false,
+        defaultBranch: 'main',
+        cloneUrlHttps: '',
+        cloneUrlSsh: '',
+        webUrl: '',
+        // branches intentionally omitted (shallow list refresh)
+      },
+    ]);
+    const cached = db.getRepoCache(gh.id)?.repos[0];
+    expect(cached?.description).toBe('updated desc');
+    expect(cached?.branches).toEqual([{ name: 'main', sha: 'abc1234' }]);
+
     db.close();
   });
 });

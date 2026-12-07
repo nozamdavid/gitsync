@@ -191,7 +191,14 @@ function DiffCell({ row, profiles }: { row: RepoComparisonRow; profiles: Profile
     case 'synced':
       return <ToneBadge tone="success">In Sync</ToneBadge>;
     case 'unknown_refs':
-      return <ToneBadge tone="muted">Refs unchecked</ToneBadge>;
+      return (
+        <ToneBadge
+          tone="muted"
+          title="Repo exists on all servers, but branch SHAs have not been fetched for every server yet. Click 'Check Branches' or open this repo to compare branches."
+        >
+          Refs unchecked
+        </ToneBadge>
+      );
     case 'single_profile':
     default:
       return <ToneBadge tone="muted">Single profile</ToneBadge>;
