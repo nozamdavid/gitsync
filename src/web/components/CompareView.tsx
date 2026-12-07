@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CalendarClock,
   ChevronRight,
   ExternalLink,
   GitBranch,
@@ -13,6 +14,7 @@ import {
   Search,
   Server,
   TriangleAlert,
+  User,
 } from 'lucide-react';
 import type {
   BranchScope,
@@ -194,6 +196,58 @@ function DiffCell({ row, profiles }: { row: RepoComparisonRow; profiles: Profile
     default:
       return <ToneBadge tone="muted">Single profile</ToneBadge>;
   }
+}
+
+function formatRuleSchedule(minutes: number): string {
+  if (minutes <= 0) return 'Manual';
+  if (minutes < 60) return `Every ${minutes}m`;
+  const hrs = minutes / 60;
+  return Number.isInteger(hrs) ? `Every ${hrs}h` : `Every ${minutes}m`;
+}
+
+function ScheduleCell({ rules }: { rules: SyncRule[] }) {
+  if (rules.length === 0) {
+    return (
+      <span className="text-[11.5px]" style={{ color: 'var(--fg-muted)' }}>
+        —
+      </span>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-1">
+      {rules.map((rule) => {
+        const scheduled = rule.intervalMinutes > 0;
+        const label = formatRuleSchedule(rule.intervalMinutes);
+        return (
+          <span
+            key={rule.id}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium whitespace-nowrap w-fit"
+            style={
+              scheduled && rule.enabled
+                ? {
+                    background: 'var(--accent-soft)',
+                    color: 'var(--accent-fg)',
+                  }
+                : {
+                    background: 'var(--bg-muted)',
+                    color: 'var(--fg-muted)',
+                  }
+            }
+            title={
+              scheduled
+                ? rule.enabled
+                  ? `Runs automatically ${label.toLowerCase()}`
+                  : `Rule paused (${label.toLowerCase()} when enabled)`
+                : 'Manual sync only'
+            }
+          >
+            {scheduled ? <CalendarClock size={11} /> : <User size={11} />}
+            {label}
+          </span>
+        );
+      })}
+    </div>
+  );
 }
 
 function ruleScopeLabel(rule: SyncRule): string {
@@ -541,7 +595,7 @@ export function CompareView({
     { id: 'enabled', label: 'Enabled', count: enabledRuleRowCount },
   ];
 
-  const columnCount = 5 + activeProfiles.length;
+  const columnCount = 6 + activeProfiles.length;
   const batchLabelA = shortProfileLabel(profiles, batch.profileAId);
   const batchLabelB = shortProfileLabel(profiles, batch.profileBId);
   const batchPairInvalid = !batch.profileAId || !batch.profileBId || batch.profileAId === batch.profileBId;
@@ -906,7 +960,7 @@ export function CompareView({
       <div className="flex-1 min-h-0 overflow-x-auto overflow-y-auto">
         <table
           className="w-full border-collapse text-[13px]"
-          style={{ minWidth: 615 + activeProfiles.length * 120 }}
+          style={{ minWidth: 700 + activeProfiles.length * 116 }}
         >
           <thead className="sticky top-0 z-10">
             <tr style={{ background: 'var(--bg-subtle)', boxShadow: 'inset 0 -1px 0 var(--border)' }}>
@@ -959,6 +1013,13 @@ export function CompareView({
                 scope="col"
               >
                 Sync Rule
+              </th>
+              <th
+                className="text-left min-w-[96px] px-3 py-2.5 text-[11.5px] font-semibold uppercase tracking-wide whitespace-nowrap"
+                style={{ color: 'var(--fg-muted)' }}
+                scope="col"
+              >
+                Schedule
               </th>
               <th
                 className="text-right w-[84px] px-3 py-2.5 text-[11.5px] font-semibold uppercase tracking-wide whitespace-nowrap"
@@ -1094,6 +1155,11 @@ export function CompareView({
                           No rule
                         </span>
                       )}
+                    </td>
+
+                    {/* Schedule */}
+                    <td className="px-3 py-2.5 min-w-[96px] whitespace-nowrap">
+                      <ScheduleCell rules={row.rules} />
                     </td>
 
                     {/* Action */}
