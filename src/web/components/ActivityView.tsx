@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -116,6 +116,28 @@ function formatCountdown(nextRunAt: string, nowMs: number): string {
   return remMins > 0 ? `in ${hrs}h ${remMins}m` : `in ${hrs}h`;
 }
 
+function formatRunTime(iso: string, nowMs: number): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  const diffMs = Math.max(0, nowMs - ts);
+  const sixHoursMs = 6 * 60 * 60_000;
+  if (diffMs < sixHoursMs) {
+    const totalSec = Math.floor(diffMs / 1000);
+    if (totalSec < 45) return 'just now';
+    const mins = Math.floor(totalSec / 60);
+    if (mins < 60) return `${mins}m ago`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? `${hrs}h ${remMins}m ago` : `${hrs}h ago`;
+  }
+  return new Date(ts).toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 function formatInterval(minutes: number): string {
   if (minutes < 60) return `every ${minutes}m`;
   const hrs = minutes / 60;
@@ -133,19 +155,11 @@ export function ActivityView({
   onRunDriftCheck,
   liveLogsByRun,
 }: ActivityViewProps) {
-  const [expandedId, setExpandedId] = useState<string | null>(runs[0]?.id ?? null);
-  const autoExpandedRef = useRef(false);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | SyncRunStatus>('all');
   const [triggerFilter, setTriggerFilter] = useState<'all' | SyncTrigger>('all');
   const [runningDrift, setRunningDrift] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!autoExpandedRef.current && expandedId === null && runs.length > 0) {
-      autoExpandedRef.current = true;
-      setExpandedId(runs[0].id);
-    }
-  }, [runs, expandedId]);
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 15_000);
@@ -507,12 +521,9 @@ export function ActivityView({
                       <span
                         className="text-[11.5px] font-mono shrink-0 hidden sm:inline"
                         style={{ color: 'var(--fg-muted)' }}
+                        title={new Date(run.startedAt).toLocaleString()}
                       >
-                        {new Date(run.startedAt).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                          second: '2-digit',
-                        })}
+                        {formatRunTime(run.startedAt, nowMs)}
                       </span>
                     </button>
 
