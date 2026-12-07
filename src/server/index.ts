@@ -6,9 +6,11 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { createDb, type Db } from './db.js';
 import { createCompareRouter } from './routes/compare.js';
+import { createNotificationsRouter } from './routes/notifications.js';
 import { createProfilesRouter } from './routes/profiles.js';
 import { createRulesRouter } from './routes/rules.js';
 import { createSyncRouter } from './routes/sync.js';
+import { createWebhooksRouter } from './routes/webhooks.js';
 import { SyncScheduler } from './scheduler.js';
 
 export function createApp(db: Db): Hono {
@@ -24,6 +26,8 @@ export function createApp(db: Db): Hono {
   app.route('/api', createCompareRouter(db));
   app.route('/api', createRulesRouter(db));
   app.route('/api', createSyncRouter(db));
+  app.route('/api', createNotificationsRouter(db));
+  app.route('/api', createWebhooksRouter(db));
 
   // Serve project assets (icon.svg)
   app.use('/assets/*', serveStatic({ root: './' }));

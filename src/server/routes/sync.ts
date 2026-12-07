@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import type { SyncEvent, SyncRun } from '../../shared/types.js';
 import type { Db } from '../db.js';
+import { notifySyncRun } from '../notifications/telegram.js';
 import { runSyncRule, syncEventBus } from '../sync-engine.js';
 
 export function createSyncRouter(db: Db): Hono {
@@ -16,7 +17,16 @@ export function createSyncRouter(db: Db): Hono {
     }
 
     try {
-      const run = await runSyncRule({ db }, id, { dryRun: Boolean(body.dryRun) });
+      const run = await runSyncRule(
+        {
+          db,
+          onRunFinished: async (finished) => {
+            await notifySyncRun(db, finished);
+          },
+        },
+        id,
+        { dryRun: Boolean(body.dryRun) }
+      );
       return c.json({ run });
     } catch (err) {
       return c.json(
@@ -34,7 +44,16 @@ export function createSyncRouter(db: Db): Hono {
 
     for (const rule of enabledRules) {
       try {
-        const run = await runSyncRule({ db }, rule.id, { dryRun });
+        const run = await runSyncRule(
+          {
+            db,
+            onRunFinished: async (finished) => {
+              await notifySyncRun(db, finished);
+            },
+          },
+          rule.id,
+          { dryRun }
+        );
         runs.push(run);
       } catch {
         // Already running or error persisted on run

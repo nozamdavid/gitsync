@@ -1,8 +1,14 @@
 import type { GitSyncDb } from './db.js';
+import {
+  getTelegramConfig,
+  notifySyncRun,
+  runDriftCheck,
+} from './notifications/telegram.js';
 import { isRuleRunning, runSyncRule } from './sync-engine.js';
 
 export class SyncScheduler {
   private timer: NodeJS.Timeout | null = null;
+  private driftCheckRunning = false;
   private readonly db: GitSyncDb;
   private readonly tickMs: number;
 
@@ -28,6 +34,8 @@ export class SyncScheduler {
   async tick(): Promise<void> {
     const now = Date.now();
     const rules = this.db.listSyncRules();
+
+    // 1. Scheduled repository syncs
     for (const rule of rules) {
       if (!rule.enabled || rule.intervalMinutes <= 0) continue;
       if (isRuleRunning(rule.id)) continue;
@@ -36,9 +44,42 @@ export class SyncScheduler {
       const dueMs = rule.intervalMinutes * 60_000;
       if (!lastMs || now - lastMs >= dueMs) {
         try {
-          await runSyncRule({ db: this.db }, rule.id, { dryRun: false });
+          await runSyncRule(
+            {
+              db: this.db,
+              onRunFinished: async (run) => {
+                await notifySyncRun(this.db, run);
+              },
+            },
+            rule.id,
+            { dryRun: false }
+          );
         } catch {
           // Errors are already recorded on the SyncRun & SyncRule
+        }
+      }
+    }
+
+    // 2. Periodic drift monitoring & Telegram alerts
+    const tg = getTelegramConfig(this.db);
+    if (
+      tg.enabled &&
+      tg.hasBotToken &&
+      tg.chatId &&
+      tg.notifyOnDrift &&
+      tg.driftCheckIntervalMinutes > 0 &&
+      !this.driftCheckRunning
+    ) {
+      const lastCheckMs = tg.lastDriftCheckAt ? Date.parse(tg.lastDriftCheckAt) : 0;
+      const dueMs = tg.driftCheckIntervalMinutes * 60_000;
+      if (!lastCheckMs || now - lastCheckMs >= dueMs) {
+        this.driftCheckRunning = true;
+        try {
+          await runDriftCheck(this.db, { refresh: true });
+        } catch {
+          // Errors are recorded in notification log / telegram lastError
+        } finally {
+          this.driftCheckRunning = false;
         }
       }
     }
