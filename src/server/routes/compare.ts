@@ -28,6 +28,7 @@ export function createCompareRouter(db: Db): Hono<AppEnv> {
       : allProfiles;
 
     const reposByProfile = new Map<string, RemoteRepo[]>();
+    const fetchedAts: string[] = [];
     const errors: Array<{ profileId: string; profileName: string; message: string }> = [];
 
     await Promise.all(
@@ -37,6 +38,7 @@ export function createCompareRouter(db: Db): Hono<AppEnv> {
 
         if (!refresh && cached && (!includeRefs || hasCachedRefs)) {
           reposByProfile.set(profile.id, cached.repos);
+          fetchedAts.push(cached.fetchedAt);
           return;
         }
 
@@ -53,13 +55,16 @@ export function createCompareRouter(db: Db): Hono<AppEnv> {
             db.updateProfile(profile.id, { lastError: null }, undefined, user.id);
           }
           db.saveRepoCache(profile.id, res.repos);
-          reposByProfile.set(profile.id, res.repos);
+          const updatedCache = db.getRepoCache(profile.id);
+          reposByProfile.set(profile.id, updatedCache?.repos ?? res.repos);
+          if (updatedCache?.fetchedAt) fetchedAts.push(updatedCache.fetchedAt);
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Failed to list repositories';
           db.updateProfile(profile.id, { lastError: message }, undefined, user.id);
           errors.push({ profileId: profile.id, profileName: profile.name, message });
           if (cached) {
             reposByProfile.set(profile.id, cached.repos);
+            fetchedAts.push(cached.fetchedAt);
           } else {
             reposByProfile.set(profile.id, []);
           }
@@ -67,12 +72,19 @@ export function createCompareRouter(db: Db): Hono<AppEnv> {
       })
     );
 
+    // Report the oldest cache timestamp among selected profiles so the UI reflects real freshness.
+    const oldestFetchedAt =
+      fetchedAts.length > 0
+        ? fetchedAts.reduce((oldest, ts) => (Date.parse(ts) < Date.parse(oldest) ? ts : oldest))
+        : new Date().toISOString();
+
     const rules = db.listSyncRules(user.id);
     const result = buildComparison({
       profiles: db.listProfiles(user.id).filter((p) => profiles.some((sel) => sel.id === p.id)),
       reposByProfile,
       rules,
       errors,
+      fetchedAt: oldestFetchedAt,
     });
 
     return c.json(result);

@@ -359,7 +359,6 @@ export function App() {
         await api.runAll(dryRun);
         await loadCompare({
           profileIds: selectedProfileIds.length > 0 ? selectedProfileIds : undefined,
-          refresh: true,
         });
         await loadRuns();
       } finally {
@@ -450,6 +449,12 @@ export function App() {
             selectedProfileIds={selectedProfileIds}
             onToggleProfileColumn={handleToggleProfileColumn}
             onRefresh={handleRefresh}
+            onReloadCached={() => {
+              void loadCompare({
+                profileIds: selectedProfileIds.length > 0 ? selectedProfileIds : undefined,
+              });
+              void loadRuns();
+            }}
             onSelectRepo={(row) => setSelectedSlug(row.slug)}
             onQuickToggleRule={handleQuickToggleRule}
             onRunRule={async (ruleId, dryRun) => {
@@ -471,7 +476,7 @@ export function App() {
             profiles={profiles}
             initialProvider={presetProvider}
             onProfilesChanged={async () => {
-              await loadProfilesAndCompare(true);
+              await loadProfilesAndCompare(false);
             }}
             onNavigateCompare={() => setActiveTab('compare')}
           />

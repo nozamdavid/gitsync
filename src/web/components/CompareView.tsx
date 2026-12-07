@@ -37,6 +37,7 @@ export interface CompareViewProps {
   selectedProfileIds: string[];
   onToggleProfileColumn: (profileId: string) => void;
   onRefresh: (includeRefs?: boolean) => void;
+  onReloadCached?: () => void;
   onSelectRepo: (row: RepoComparisonRow) => void;
   onQuickToggleRule: (rule: SyncRule) => Promise<void>;
   onRunRule: (ruleId: string, dryRun?: boolean) => Promise<void>;
@@ -474,6 +475,7 @@ export function CompareView({
   selectedProfileIds,
   onToggleProfileColumn,
   onRefresh,
+  onReloadCached,
   onSelectRepo,
   onQuickToggleRule,
   onRunRule,
@@ -656,7 +658,8 @@ export function CompareView({
         intervalMinutes: batch.intervalMinutes,
       });
       setSelectedSlugs(new Set());
-      onRefresh(false);
+      if (onReloadCached) onReloadCached();
+      else onRefresh(false);
     } catch (err) {
       setBatchError(err instanceof Error ? err.message : 'Failed to apply sync rules.');
     } finally {
