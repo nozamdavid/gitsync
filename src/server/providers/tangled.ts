@@ -323,35 +323,64 @@ function extractErrorMessage(body: string): string {
   return trimmed.length > 200 ? `${trimmed.slice(0, 200)}…` : trimmed;
 }
 
+function formatFetchError(err: unknown): string {
+  const base = errorMessage(err);
+  if (err && typeof err === 'object' && 'cause' in err && err.cause) {
+    const cause = err.cause as { code?: unknown; message?: unknown };
+    const detail = [asString(cause.code), asString(cause.message)].filter(Boolean).join(': ');
+    if (detail && !base.includes(detail)) {
+      return `${base} (${detail})`;
+    }
+  }
+  return base;
+}
+
 async function requestJson<T>(
   url: string,
   init?: RequestInit,
   context?: string
 ): Promise<T> {
   const label = context ?? `${init?.method ?? 'GET'} ${url}`;
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      ...init,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-  } catch (err) {
-    throw new Error(`Tangled: ${label} failed: ${errorMessage(err)}`);
+  const isIdempotent = !init?.method || init.method.toUpperCase() === 'GET';
+  const maxAttempts = isIdempotent ? 3 : 1;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (err) {
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, attempt * 350));
+        continue;
+      }
+      throw new Error(`Tangled: ${label} failed: ${formatFetchError(err)}`);
+    }
+
+    const text = await response.text();
+    if (!response.ok) {
+      const transient = response.status === 502 || response.status === 503 || response.status === 504;
+      if (transient && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, attempt * 350));
+        continue;
+      }
+      throw new TangledHttpError(
+        `Tangled: ${label} failed (HTTP ${response.status}): ${extractErrorMessage(text)}`,
+        response.status,
+        text
+      );
+    }
+    if (!text.trim()) return undefined as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new Error(`Tangled: ${label} returned invalid JSON`);
+    }
   }
-  const text = await response.text();
-  if (!response.ok) {
-    throw new TangledHttpError(
-      `Tangled: ${label} failed (HTTP ${response.status}): ${extractErrorMessage(text)}`,
-      response.status,
-      text
-    );
-  }
-  if (!text.trim()) return undefined as T;
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new Error(`Tangled: ${label} returned invalid JSON`);
-  }
+
+  throw new Error(`Tangled: ${label} failed after ${maxAttempts} attempts`);
 }
 
 async function mapWithConcurrency<T, R>(
