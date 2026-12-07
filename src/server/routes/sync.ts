@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
-import type { SyncEvent, SyncRun } from '../../shared/types.js';
+import type { SyncEvent, SyncRun, SyncRunStatus, SyncTrigger } from '../../shared/types.js';
 import type { Db } from '../db.js';
 import { notifySyncRun } from '../notifications/telegram.js';
 import { listUpcomingRuns } from '../scheduler.js';
@@ -70,8 +70,24 @@ export function createSyncRouter(db: Db): Hono {
 
   app.get('/sync/runs', (c) => {
     const limit = Math.min(200, Math.max(1, Number(c.req.query('limit') ?? 50) || 50));
+    const offset = Math.max(0, Number(c.req.query('offset') ?? 0) || 0);
+    const perRepoRaw = Number(c.req.query('perRepo') ?? 0);
+    const perRepo = Number.isFinite(perRepoRaw) && perRepoRaw > 0 ? Math.floor(perRepoRaw) : undefined;
     const repoSlug = c.req.query('repoSlug')?.trim() || undefined;
-    return c.json({ runs: db.listSyncRuns(limit, repoSlug) });
+    const status = (c.req.query('status')?.trim() || undefined) as SyncRunStatus | undefined;
+    const trigger = (c.req.query('trigger')?.trim() || undefined) as SyncTrigger | undefined;
+
+    const result = db.querySyncRuns({ limit, offset, repoSlug, status, trigger, perRepo });
+    const totalAll = perRepo
+      ? db.querySyncRuns({ limit: 1, offset: 0, repoSlug, status, trigger }).total
+      : result.total;
+
+    return c.json({
+      runs: result.runs,
+      total: result.total,
+      totalAll,
+      hasMore: result.hasMore,
+    });
   });
 
   app.get('/sync/runs/:id', (c) => {

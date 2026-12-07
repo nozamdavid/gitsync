@@ -13,6 +13,8 @@ import type {
   SyncEvent,
   SyncRule,
   SyncRun,
+  SyncRunStatus,
+  SyncTrigger,
   TangledKnotInfo,
   TelegramConfig,
   TelegramConfigInput,
@@ -230,10 +232,33 @@ export const api = {
       body: JSON.stringify({ dryRun }),
     }),
   listUpcomingRuns: () => request<{ upcoming: UpcomingRun[]; now: string }>('/api/sync/upcoming'),
-  listRuns: (limit = 50, repoSlug?: string) => {
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (repoSlug) params.set('repoSlug', repoSlug);
-    return request<{ runs: SyncRun[] }>(`/api/sync/runs?${params.toString()}`);
+  listRuns: (
+    limitOrOptions:
+      | number
+      | {
+          limit?: number;
+          offset?: number;
+          repoSlug?: string;
+          status?: SyncRunStatus;
+          trigger?: SyncTrigger;
+          perRepo?: number;
+        } = 50,
+    repoSlug?: string
+  ) => {
+    const opts =
+      typeof limitOrOptions === 'number'
+        ? { limit: limitOrOptions, repoSlug }
+        : limitOrOptions;
+    const params = new URLSearchParams();
+    if (opts.limit !== undefined) params.set('limit', String(opts.limit));
+    if (opts.offset !== undefined && opts.offset > 0) params.set('offset', String(opts.offset));
+    if (opts.perRepo !== undefined && opts.perRepo > 0) params.set('perRepo', String(opts.perRepo));
+    if (opts.repoSlug) params.set('repoSlug', opts.repoSlug);
+    if (opts.status) params.set('status', opts.status);
+    if (opts.trigger) params.set('trigger', opts.trigger);
+    return request<{ runs: SyncRun[]; total: number; totalAll: number; hasMore: boolean }>(
+      `/api/sync/runs?${params.toString()}`
+    );
   },
 };
 

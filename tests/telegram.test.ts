@@ -275,6 +275,55 @@ describe('Telegram notifications & drift monitoring', () => {
     });
     expect(db.getSyncRun('r-sched')?.trigger).toBe('scheduler');
 
+    // Verify perRepo=2 cap and pagination
+    for (let i = 1; i <= 4; i++) {
+      db.insertSyncRun({
+        id: `r-fast-${i}`,
+        ruleId: ruleFast.id,
+        repoSlug: 'fast-repo',
+        profileAId: gh.id,
+        profileBId: tngl.id,
+        direction: 'bidirectional',
+        branchScope: 'all',
+        dryRun: false,
+        trigger: 'manual',
+        status: 'success',
+        summary: `Run ${i}`,
+        changes: [],
+        logs: [],
+        startedAt: `2026-12-07T18:0${i}:00.000Z`,
+      });
+    }
+    db.insertSyncRun({
+      id: 'r-slow-1',
+      ruleId: ruleSlow.id,
+      repoSlug: 'slow-repo',
+      profileAId: gh.id,
+      profileBId: tngl.id,
+      direction: 'a_to_b',
+      branchScope: 'main_only',
+      dryRun: false,
+      trigger: 'scheduler',
+      status: 'success',
+      summary: 'Slow 1',
+      changes: [],
+      logs: [],
+      startedAt: '2026-12-07T18:02:30.000Z',
+    });
+
+    const capped = db.querySyncRuns({ perRepo: 2, limit: 10, offset: 0 });
+    expect(capped.total).toBe(3); // 2 latest of fast-repo + 1 of slow-repo
+    expect(capped.runs.map((r) => r.id)).toEqual(['r-fast-4', 'r-fast-3', 'r-slow-1']);
+
+    const paged1 = db.querySyncRuns({ limit: 2, offset: 0 });
+    expect(paged1.total).toBe(6);
+    expect(paged1.hasMore).toBe(true);
+    expect(paged1.runs).toHaveLength(2);
+
+    const paged3 = db.querySyncRuns({ limit: 2, offset: 4 });
+    expect(paged3.hasMore).toBe(false);
+    expect(paged3.runs).toHaveLength(2);
+
     db.close();
   });
 });

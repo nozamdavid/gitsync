@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -8,6 +8,7 @@ import {
   CalendarClock,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Clock,
   Play,
@@ -24,6 +25,7 @@ import type {
   SyncTrigger,
   UpcomingRun,
 } from '../../shared/types';
+import { api } from '../lib/api';
 
 export interface ActivityViewProps {
   runs: SyncRun[];
@@ -157,8 +159,15 @@ export function ActivityView({
   onRunDriftCheck,
   liveLogsByRun,
 }: ActivityViewProps) {
+  const PAGE_SIZE = 20;
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showAllUpcoming, setShowAllUpcoming] = useState(false);
+  const [showAllHistory, setShowAllHistory] = useState(false);
+  const [page, setPage] = useState(0);
+  const [pagedRuns, setPagedRuns] = useState<SyncRun[]>([]);
+  const [totalRuns, setTotalRuns] = useState(0);
+  const [totalAllRuns, setTotalAllRuns] = useState(0);
+  const [loadingPage, setLoadingPage] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'all' | SyncRunStatus>('all');
   const [triggerFilter, setTriggerFilter] = useState<'all' | SyncTrigger>('all');
   const [runningDrift, setRunningDrift] = useState(false);
@@ -169,6 +178,32 @@ export function ActivityView({
     return () => clearInterval(id);
   }, []);
 
+  const fetchHistoryPage = useCallback(async () => {
+    setLoadingPage(true);
+    try {
+      const res = await api.listRuns({
+        limit: PAGE_SIZE,
+        offset: page * PAGE_SIZE,
+        perRepo: showAllHistory ? undefined : 2,
+        status: statusFilter === 'all' ? undefined : statusFilter,
+        trigger: triggerFilter === 'all' ? undefined : triggerFilter,
+      });
+      setPagedRuns(res.runs);
+      setTotalRuns(res.total);
+      setTotalAllRuns(res.totalAll);
+    } catch {
+      // keep existing runs on transient failure
+    } finally {
+      setLoadingPage(false);
+    }
+  }, [page, showAllHistory, statusFilter, triggerFilter]);
+
+  // Refetch whenever pagination, filters, or live runs stream changes
+  const latestRunSignature = runs[0] ? `${runs[0].id}:${runs[0].status}:${runs[0].finishedAt ?? ''}` : '';
+  useEffect(() => {
+    void fetchHistoryPage();
+  }, [fetchHistoryPage, latestRunSignature]);
+
   const imminentCutoffMs = 2 * 60_000;
   const imminentUpcoming = upcoming.filter(
     (item) => Date.parse(item.nextRunAt) - nowMs < imminentCutoffMs
@@ -177,12 +212,10 @@ export function ActivityView({
   const hiddenUpcomingCount = Math.max(0, upcoming.length - imminentUpcoming.length);
 
   const profileMap = new Map(profiles.map((p) => [p.id, p]));
-  const filtered = runs.filter((r) => {
-    if (statusFilter !== 'all' && r.status !== statusFilter) return false;
-    const effectiveTrigger: SyncTrigger = r.trigger ?? 'manual';
-    if (triggerFilter !== 'all' && effectiveTrigger !== triggerFilter) return false;
-    return true;
-  });
+  const liveById = new Map(runs.map((r) => [r.id, r]));
+  const displayedRuns = pagedRuns.map((r) => liveById.get(r.id) ?? r);
+  const totalPages = Math.max(1, Math.ceil(totalRuns / PAGE_SIZE));
+  const hiddenOlderByPerRepo = !showAllHistory ? Math.max(0, totalAllRuns - totalRuns) : 0;
 
   const handleRunDrift = async () => {
     setRunningDrift(true);
@@ -211,7 +244,10 @@ export function ActivityView({
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={triggerFilter}
-            onChange={(e) => setTriggerFilter(e.target.value as 'all' | SyncTrigger)}
+            onChange={(e) => {
+              setTriggerFilter(e.target.value as 'all' | SyncTrigger);
+              setPage(0);
+            }}
             className="gs-select"
             aria-label="Filter runs by trigger"
           >
@@ -222,11 +258,14 @@ export function ActivityView({
           </select>
           <select
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as 'all' | SyncRunStatus)}
+            onChange={(e) => {
+              setStatusFilter(e.target.value as 'all' | SyncRunStatus);
+              setPage(0);
+            }}
             className="gs-select"
             aria-label="Filter runs by status"
           >
-            <option value="all">All statuses ({runs.length})</option>
+            <option value="all">All statuses ({totalAllRuns || runs.length})</option>
             <option value="success">Success</option>
             <option value="conflict">Conflict</option>
             <option value="error">Error</option>
@@ -234,11 +273,14 @@ export function ActivityView({
           </select>
           <button
             type="button"
-            onClick={onRefresh}
-            disabled={loading}
+            onClick={() => {
+              onRefresh();
+              void fetchHistoryPage();
+            }}
+            disabled={loading || loadingPage}
             className="gs-btn"
           >
-            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+            <RefreshCw size={14} className={loading || loadingPage ? 'animate-spin' : ''} />
             Refresh
           </button>
         </div>
@@ -444,20 +486,40 @@ export function ActivityView({
 
         {/* Past & Live Runs */}
         <section>
-          <div className="flex items-center gap-2 mb-2">
-            <Terminal size={15} style={{ color: 'var(--fg-muted)' }} />
-            <h2 className="text-[13.5px] font-semibold" style={{ color: 'var(--fg)' }}>
-              Run History
-            </h2>
-            <span
-              className="px-1.5 py-0.5 text-[11px] font-mono rounded-full tabular-nums"
-              style={{ background: 'var(--bg-muted)', color: 'var(--fg-secondary)' }}
-            >
-              {filtered.length}
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div className="flex items-center gap-2">
+              <Terminal size={15} style={{ color: 'var(--fg-muted)' }} />
+              <h2 className="text-[13.5px] font-semibold" style={{ color: 'var(--fg)' }}>
+                Run History
+              </h2>
+              <span
+                className="px-1.5 py-0.5 text-[11px] font-mono rounded-full tabular-nums"
+                style={{ background: 'var(--bg-muted)', color: 'var(--fg-secondary)' }}
+              >
+                {totalRuns}
+              </span>
+              {!showAllHistory && (
+                <span className="text-[11.5px]" style={{ color: 'var(--fg-muted)' }}>
+                  (max 2 per repo)
+                </span>
+              )}
+            </div>
+
+            {(hiddenOlderByPerRepo > 0 || showAllHistory) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAllHistory((v) => !v);
+                  setPage(0);
+                }}
+                className="gs-btn gs-btn-ghost gs-btn-sm"
+              >
+                {showAllHistory ? 'Show max 2 / repo' : `Show all history (${totalAllRuns})`}
+              </button>
+            )}
           </div>
 
-          {filtered.length === 0 ? (
+          {displayedRuns.length === 0 ? (
             <div
               className="rounded-lg border px-6 py-10 text-center max-w-lg mx-auto mt-4"
               style={{
@@ -467,10 +529,12 @@ export function ActivityView({
             >
               <Terminal size={22} className="mx-auto mb-2.5" style={{ color: 'var(--fg-muted)' }} />
               <div className="text-[14px] font-medium" style={{ color: 'var(--fg)' }}>
-                {runs.length === 0 ? 'No sync runs recorded yet' : 'No runs match the active filters'}
+                {totalAllRuns === 0 && runs.length === 0
+                  ? 'No sync runs recorded yet'
+                  : 'No runs match the active filters'}
               </div>
               <p className="text-[13px] mt-1" style={{ color: 'var(--fg-secondary)' }}>
-                {runs.length === 0
+                {totalAllRuns === 0 && runs.length === 0
                   ? 'Configure a sync rule on any repository and run a Dry Run or Sync Now to inspect push activity here.'
                   : 'Try clearing the status or trigger filter to see all recorded runs.'}
               </p>
@@ -483,7 +547,7 @@ export function ActivityView({
                 background: 'var(--bg)',
               }}
             >
-              {filtered.map((run) => {
+              {displayedRuns.map((run) => {
                 const expanded = expandedId === run.id;
                 const meta = statusMeta(run.status);
                 const trig = triggerMeta(run.trigger);
@@ -697,6 +761,63 @@ export function ActivityView({
                   </div>
                 );
               })}
+
+              {/* Footer: Show more + pagination */}
+              {(totalPages > 1 || hiddenOlderByPerRepo > 0) && (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12px]"
+                  style={{
+                    background: 'var(--bg-subtle)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--fg-muted)',
+                  }}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <span className="tabular-nums">
+                      Showing {page * PAGE_SIZE + 1}–{Math.min(totalRuns, (page + 1) * PAGE_SIZE)} of{' '}
+                      {totalRuns}
+                    </span>
+                    {hiddenOlderByPerRepo > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowAllHistory(true);
+                          setPage(0);
+                        }}
+                        className="gs-btn gs-btn-sm"
+                      >
+                        Show more ({hiddenOlderByPerRepo} older)
+                      </button>
+                    )}
+                  </div>
+
+                  {totalPages > 1 && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={page === 0 || loadingPage}
+                        onClick={() => setPage((p) => Math.max(0, p - 1))}
+                        className="gs-btn gs-btn-sm"
+                      >
+                        <ChevronLeft size={13} />
+                        Prev
+                      </button>
+                      <span className="px-2 font-mono text-[11.5px] tabular-nums" style={{ color: 'var(--fg-secondary)' }}>
+                        {page + 1} / {totalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={page + 1 >= totalPages || loadingPage}
+                        onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                        className="gs-btn gs-btn-sm"
+                      >
+                        Next
+                        <ChevronRight size={13} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </section>

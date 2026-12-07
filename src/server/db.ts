@@ -11,6 +11,7 @@ import type {
   SyncRule,
   SyncRun,
   SyncRunStatus,
+  SyncTrigger,
   UpdateProfileInput,
   UpsertSyncRuleInput,
   RemoteRepo,
@@ -125,6 +126,15 @@ export interface ProfileMetaPatch {
   lastError?: string | null;
 }
 
+export interface QuerySyncRunsOptions {
+  limit?: number;
+  offset?: number;
+  repoSlug?: string;
+  status?: SyncRunStatus;
+  trigger?: SyncTrigger;
+  perRepo?: number;
+}
+
 export interface Db {
   listProfiles(): Profile[];
   getProfile(id: string): Profile | null;
@@ -150,6 +160,7 @@ export interface Db {
   updateSyncRun(run: SyncRun): void;
   markInterruptedRuns(): number;
   listSyncRuns(limit?: number, repoSlug?: string): SyncRun[];
+  querySyncRuns(options?: QuerySyncRunsOptions): { runs: SyncRun[]; total: number; hasMore: boolean };
   getSyncRun(id: string): SyncRun | null;
 
   saveRepoCache(profileId: string, repos: RemoteRepo[]): void;
@@ -695,6 +706,65 @@ export function createDb(dataDir?: string): Db {
     return rows.map(rowToRun);
   };
 
+  const querySyncRuns = (
+    options: QuerySyncRunsOptions = {}
+  ): { runs: SyncRun[]; total: number; hasMore: boolean } => {
+    const limit = Math.min(200, Math.max(1, options.limit ?? 50));
+    const offset = Math.max(0, options.offset ?? 0);
+    const perRepo = options.perRepo && options.perRepo > 0 ? Math.floor(options.perRepo) : 0;
+
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (options.repoSlug) {
+      where.push('repo_slug = ?');
+      params.push(options.repoSlug.trim().toLowerCase());
+    }
+    if (options.status) {
+      where.push('status = ?');
+      params.push(options.status);
+    }
+    if (options.trigger) {
+      where.push('trigger_source = ?');
+      params.push(options.trigger);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+
+    if (perRepo > 0) {
+      const cte = `
+        WITH ranked AS (
+          SELECT *, ROW_NUMBER() OVER (PARTITION BY repo_slug ORDER BY started_at DESC) AS rn
+          FROM sync_runs
+          ${whereSql}
+        )
+      `;
+      const countRow = sqlite
+        .prepare(`${cte} SELECT COUNT(*) AS cnt FROM ranked WHERE rn <= ?`)
+        .get(...params, perRepo) as { cnt: number } | undefined;
+      const total = Number(countRow?.cnt ?? 0);
+      const rows = sqlite
+        .prepare(`${cte} SELECT * FROM ranked WHERE rn <= ? ORDER BY started_at DESC LIMIT ? OFFSET ?`)
+        .all(...params, perRepo, limit, offset) as unknown as RunRow[];
+      return {
+        runs: rows.map(rowToRun),
+        total,
+        hasMore: offset + rows.length < total,
+      };
+    }
+
+    const countRow = sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM sync_runs ${whereSql}`)
+      .get(...params) as { cnt: number } | undefined;
+    const total = Number(countRow?.cnt ?? 0);
+    const rows = sqlite
+      .prepare(`SELECT * FROM sync_runs ${whereSql} ORDER BY started_at DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as unknown as RunRow[];
+    return {
+      runs: rows.map(rowToRun),
+      total,
+      hasMore: offset + rows.length < total,
+    };
+  };
+
   const getSyncRun = (id: string): SyncRun | null => {
     const row = sqlite.prepare('SELECT * FROM sync_runs WHERE id = ?').get(id) as
       | RunRow
@@ -881,6 +951,7 @@ export function createDb(dataDir?: string): Db {
     updateSyncRun,
     markInterruptedRuns,
     listSyncRuns,
+    querySyncRuns,
     getSyncRun,
     saveRepoCache,
     getRepoCache,
