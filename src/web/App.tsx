@@ -13,19 +13,43 @@ import { ActivityView } from './components/ActivityView';
 import { CompareView } from './components/CompareView';
 import { ProfilesView } from './components/ProfilesView';
 import { RepoDetailDrawer } from './components/RepoDetailDrawer';
+import { SettingsView } from './components/SettingsView';
 import { Sidebar, type NavTab } from './components/Sidebar';
 
 function readInitialDark(): boolean {
   if (typeof window === 'undefined') return false;
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('theme') === 'dark') return true;
+  if (params.get('theme') === 'light') return false;
   const saved = window.localStorage.getItem('gitsync-theme');
   if (saved === 'dark') return true;
   if (saved === 'light') return false;
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
 }
 
+const VALID_TABS: NavTab[] = ['compare', 'profiles', 'activity', 'settings'];
+
+function readHashTab(): NavTab {
+  if (typeof window === 'undefined') return 'compare';
+  const hash = window.location.hash.replace(/^#\/?/, '') as NavTab;
+  return VALID_TABS.includes(hash) ? hash : 'compare';
+}
+
 export function App() {
   const [dark, setDark] = useState<boolean>(readInitialDark);
-  const [activeTab, setActiveTab] = useState<NavTab>('compare');
+  const [activeTab, setActiveTabState] = useState<NavTab>(readHashTab);
+  const setActiveTab = useCallback((tab: NavTab) => {
+    setActiveTabState(tab);
+    if (typeof window !== 'undefined' && window.location.hash !== `#${tab}`) {
+      window.history.replaceState(null, '', `#${tab}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onHashChange = () => setActiveTabState(readHashTab());
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
   const [presetProvider, setPresetProvider] = useState<ProviderType | undefined>(undefined);
 
   const [profiles, setProfiles] = useState<Profile[]>([]);
@@ -42,11 +66,21 @@ export function App() {
   const [runningAll, setRunningAll] = useState<boolean>(false);
   const [liveLogsByRun, setLiveLogsByRun] = useState<Record<string, string[]>>({});
   const [liveLogsBySlug, setLiveLogsBySlug] = useState<Record<string, string[]>>({});
+  const [telegramEnabled, setTelegramEnabled] = useState<boolean>(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
     window.localStorage.setItem('gitsync-theme', dark ? 'dark' : 'light');
   }, [dark]);
+
+  const loadTelegramStatus = useCallback(async () => {
+    try {
+      const res = await api.getTelegramConfig();
+      setTelegramEnabled(res.config.enabled && res.config.hasBotToken && Boolean(res.config.chatId));
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const loadRuns = useCallback(async () => {
     setLoadingRuns(true);
@@ -101,7 +135,8 @@ export function App() {
   useEffect(() => {
     void loadProfilesAndCompare(false);
     void loadRuns();
-  }, [loadProfilesAndCompare, loadRuns]);
+    void loadTelegramStatus();
+  }, [loadProfilesAndCompare, loadRuns, loadTelegramStatus]);
 
   // Subscribe to real-time SSE sync events
   useEffect(() => {
@@ -176,6 +211,8 @@ export function App() {
         targetVisibility: rule.targetVisibility,
         allowPublicMirror: rule.allowPublicMirror,
         forcePush: rule.forcePush,
+        pruneDeletedBranches: rule.pruneDeletedBranches,
+        syncDefaultBranch: rule.syncDefaultBranch,
         intervalMinutes: rule.intervalMinutes,
       });
       await loadCompare({
@@ -233,7 +270,12 @@ export function App() {
     return runs.find((r) => r.repoSlug === selectedSlug) ?? null;
   }, [runs, selectedSlug]);
 
-  const issueCount = (compare?.summary.missingSome ?? 0) + (compare?.summary.diverged ?? 0);
+  // Unique repos that have either missing sides or diverged branches
+  const issueCount = useMemo(() => {
+    if (!compare) return 0;
+    return compare.rows.filter((r) => r.hasMissing || r.hasDiverged).length;
+  }, [compare]);
+
   const enabledRulesCount = compare?.summary.enabledRules ?? 0;
 
   return (
@@ -243,13 +285,13 @@ export function App() {
         onSelectTab={(tab) => {
           setActiveTab(tab);
           if (tab === 'activity') void loadRuns();
+          if (tab === 'settings') void loadTelegramStatus();
         }}
         profiles={profiles}
         issueCount={issueCount}
         enabledRulesCount={enabledRulesCount}
         runningCount={runningRuleIds.size}
-        runningAll={runningAll}
-        onRunAll={() => void handleRunAll(false)}
+        telegramEnabled={telegramEnabled}
         onAddProfile={() => {
           setPresetProvider(undefined);
           setActiveTab('profiles');
@@ -302,6 +344,17 @@ export function App() {
             loading={loadingRuns}
             onRefresh={() => void loadRuns()}
             liveLogsByRun={liveLogsByRun}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsView
+            onConfigChanged={() => void loadTelegramStatus()}
+            onRulesImported={async () => {
+              await loadCompare({
+                profileIds: selectedProfileIds.length > 0 ? selectedProfileIds : undefined,
+              });
+            }}
           />
         )}
 

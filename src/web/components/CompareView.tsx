@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronRight,
   ExternalLink,
   GitBranch,
   GitCompareArrows,
@@ -14,12 +15,15 @@ import {
   TriangleAlert,
 } from 'lucide-react';
 import type {
+  BranchScope,
   CompareResponse,
   Profile,
   ProviderType,
   RepoComparisonRow,
+  SyncDirection,
   SyncRule,
 } from '../../shared/types';
+import { api } from '../lib/api';
 import { ProviderIcon } from './ProviderIcon';
 
 export interface CompareViewProps {
@@ -42,6 +46,14 @@ export interface CompareViewProps {
 
 type FilterTab = 'all' | 'missing' | 'diverged' | 'synced' | 'enabled';
 type PrivacyFilter = 'any' | 'private' | 'public';
+
+interface BatchState {
+  profileAId: string;
+  profileBId: string;
+  direction: SyncDirection;
+  branchScope: BranchScope;
+  autoCreateMissing: boolean;
+}
 
 function shortProfileLabel(profiles: Profile[], profileId: string): string {
   const profile = profiles.find((p) => p.id === profileId);
@@ -101,40 +113,43 @@ function ToneBadge({
   tone,
   children,
   dashed,
+  title,
 }: {
   tone: 'success' | 'warning' | 'danger' | 'muted' | 'accent';
   children: React.ReactNode;
   dashed?: boolean;
+  title?: string;
 }) {
   const styles: Record<typeof tone, React.CSSProperties> = {
     success: {
       background: 'var(--success-soft)',
       color: 'var(--success)',
-      border: `1px solid var(--success-border)`,
+      border: '1px solid var(--success-border)',
     },
     warning: {
       background: 'var(--warning-soft)',
       color: 'var(--warning)',
-      border: `1px solid var(--warning-border)`,
+      border: '1px solid var(--warning-border)',
     },
     danger: {
       background: 'var(--danger-soft)',
       color: 'var(--danger)',
-      border: `1px solid var(--danger-border)`,
+      border: '1px solid var(--danger-border)',
     },
     muted: {
       background: 'var(--bg-muted)',
       color: 'var(--fg-muted)',
-      border: `1px solid var(--border)`,
+      border: '1px solid var(--border)',
     },
     accent: {
       background: 'var(--accent-soft)',
       color: 'var(--accent-fg)',
-      border: `1px solid var(--accent-soft)`,
+      border: '1px solid var(--accent-soft)',
     },
   };
   return (
     <span
+      title={title}
       className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium whitespace-nowrap ${
         dashed ? 'border-dashed' : ''
       }`}
@@ -145,30 +160,33 @@ function ToneBadge({
   );
 }
 
-function DiffBadge({
-  row,
-  profiles,
-}: {
-  row: RepoComparisonRow;
-  profiles: Profile[];
-}) {
+/**
+ * Diff column: shows BOTH diverged and missing badges when a repo has both
+ * problems, otherwise a single status badge.
+ */
+function DiffCell({ row, profiles }: { row: RepoComparisonRow; profiles: Profile[] }) {
+  if (row.hasDiverged || row.hasMissing) {
+    const missingNames = row.missingProfileIds
+      .map((id) => shortProfileLabel(profiles, id))
+      .join(', ');
+    return (
+      <div className="flex flex-col items-start gap-1">
+        {row.hasDiverged && (
+          <ToneBadge tone="danger" title={`${row.divergedBranchCount} diverged branches`}>
+            Diverged ({row.divergedBranchCount})
+          </ToneBadge>
+        )}
+        {row.hasMissing && (
+          <ToneBadge tone="warning" dashed title={`Missing on ${missingNames}`}>
+            Missing ({row.missingProfileIds.length})
+          </ToneBadge>
+        )}
+      </div>
+    );
+  }
   switch (row.diffStatus) {
     case 'synced':
       return <ToneBadge tone="success">In Sync</ToneBadge>;
-    case 'missing_some': {
-      const names = row.missingProfileIds
-        .map((id) => shortProfileLabel(profiles, id))
-        .join(', ');
-      return <ToneBadge tone="warning">Missing on {names}</ToneBadge>;
-    }
-    case 'diverged': {
-      const divergedCount = row.branchDiffs.filter((d) => d.status === 'diverged').length;
-      return (
-        <ToneBadge tone="danger">
-          Diverged ({divergedCount} {divergedCount === 1 ? 'branch' : 'branches'})
-        </ToneBadge>
-      );
-    }
     case 'unknown_refs':
       return <ToneBadge tone="muted">Refs unchecked</ToneBadge>;
     case 'single_profile':
@@ -188,13 +206,7 @@ function ruleScopeLabel(rule: SyncRule): string {
   }
 }
 
-function RuleDirectionBadge({
-  rule,
-  profiles,
-}: {
-  rule: SyncRule;
-  profiles: Profile[];
-}) {
+function RuleDirectionBadge({ rule, profiles }: { rule: SyncRule; profiles: Profile[] }) {
   const a = shortProfileLabel(profiles, rule.profileAId);
   const b = shortProfileLabel(profiles, rule.profileBId);
   const label =
@@ -216,16 +228,13 @@ function RuleDirectionBadge({
 function ProfileCell({ repo }: { repo: RepoComparisonRow['presence'][string] }) {
   if (!repo) {
     return (
-      <span
-        className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-medium border border-dashed whitespace-nowrap"
-        style={{ borderColor: 'var(--border-strong)', color: 'var(--fg-muted)' }}
-      >
+      <ToneBadge tone="muted" dashed>
         Missing
-      </span>
+      </ToneBadge>
     );
   }
   return (
-    <div className="flex items-center gap-1.5 min-w-0">
+    <div className="flex items-center gap-1 min-w-0">
       <span
         className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-mono whitespace-nowrap"
         style={{
@@ -237,8 +246,12 @@ function ProfileCell({ repo }: { repo: RepoComparisonRow['presence'][string] }) 
         {repo.defaultBranch || '—'}
       </span>
       {repo.branches && repo.branches.length > 0 && (
-        <span className="text-[11px] tabular-nums whitespace-nowrap" style={{ color: 'var(--fg-muted)' }}>
-          {repo.branches.length} {repo.branches.length === 1 ? 'branch' : 'branches'}
+        <span
+          className="text-[11px] tabular-nums whitespace-nowrap"
+          style={{ color: 'var(--fg-muted)' }}
+          title={`${repo.branches.length} branches`}
+        >
+          {repo.branches.length} br
         </span>
       )}
       {repo.isPrivate && (
@@ -307,23 +320,80 @@ export function CompareView({
   const [filterTab, setFilterTab] = useState<FilterTab>('all');
   const [search, setSearch] = useState('');
   const [privacyFilter, setPrivacyFilter] = useState<PrivacyFilter>('any');
+  const [selectedSlugs, setSelectedSlugs] = useState<Set<string>>(() => new Set());
+  const [batch, setBatch] = useState<BatchState>({
+    profileAId: '',
+    profileBId: '',
+    direction: 'a_to_b',
+    branchScope: 'all',
+    autoCreateMissing: true,
+  });
+  const [applyingBatch, setApplyingBatch] = useState(false);
+  const [batchError, setBatchError] = useState<string | null>(null);
+
+  const searchRef = useRef<HTMLInputElement | null>(null);
 
   const activeProfiles = compare?.profiles ?? profiles;
   const rows = compare?.rows ?? [];
   const summary = compare?.summary;
 
+  // Pressing "/" anywhere outside an input focuses the search box
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== '/') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      searchRef.current?.focus();
+      searchRef.current?.select();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Keep batch profile ids valid as the profile list changes
+  useEffect(() => {
+    setBatch((prev) => {
+      const a = profiles.some((p) => p.id === prev.profileAId)
+        ? prev.profileAId
+        : (profiles[0]?.id ?? '');
+      const b =
+        profiles.some((p) => p.id === prev.profileBId) && prev.profileBId !== a
+          ? prev.profileBId
+          : (profiles.find((p) => p.id !== a)?.id ?? '');
+      return a === prev.profileAId && b === prev.profileBId ? prev : { ...prev, profileAId: a, profileBId: b };
+    });
+  }, [profiles]);
+
+  // Drop selections for repos that disappeared after a refresh
+  useEffect(() => {
+    setSelectedSlugs((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set([...prev].filter((slug) => rows.some((r) => r.slug === slug)));
+      return valid.size === prev.size ? prev : valid;
+    });
+  }, [rows]);
+
   const enabledRuleRowCount = useMemo(
     () => rows.filter((r) => r.rules.some((rule) => rule.enabled)).length,
     [rows]
   );
-
-  const enabledRulesCount = summary?.enabledRules ?? 0;
+  const missingRowCount = useMemo(() => rows.filter((r) => r.hasMissing).length, [rows]);
+  const divergedRowCount = useMemo(() => rows.filter((r) => r.hasDiverged).length, [rows]);
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
     return rows.filter((row) => {
-      if (filterTab === 'missing' && row.diffStatus !== 'missing_some') return false;
-      if (filterTab === 'diverged' && row.diffStatus !== 'diverged') return false;
+      if (filterTab === 'missing' && !row.hasMissing) return false;
+      if (filterTab === 'diverged' && !row.hasDiverged) return false;
       if (filterTab === 'synced' && row.diffStatus !== 'synced') return false;
       if (filterTab === 'enabled' && !row.rules.some((rule) => rule.enabled)) return false;
       if (privacyFilter !== 'any') {
@@ -339,6 +409,70 @@ export function CompareView({
       return true;
     });
   }, [rows, filterTab, privacyFilter, search]);
+
+  const selectedCount = useMemo(
+    () => [...selectedSlugs].filter((slug) => rows.some((r) => r.slug === slug)).length,
+    [selectedSlugs, rows]
+  );
+
+  const allFilteredSelected =
+    filteredRows.length > 0 && filteredRows.every((r) => selectedSlugs.has(r.slug));
+
+  const toggleRow = (slug: string) => {
+    setSelectedSlugs((prev) => {
+      const next = new Set(prev);
+      if (next.has(slug)) next.delete(slug);
+      else next.add(slug);
+      return next;
+    });
+  };
+
+  const toggleAllFiltered = () => {
+    setSelectedSlugs((prev) => {
+      if (allFilteredSelected) {
+        const next = new Set(prev);
+        for (const r of filteredRows) next.delete(r.slug);
+        return next;
+      }
+      const next = new Set(prev);
+      for (const r of filteredRows) next.add(r.slug);
+      return next;
+    });
+  };
+
+  const clearSelection = () => {
+    setSelectedSlugs(new Set());
+    setBatchError(null);
+  };
+
+  const handleApplyBatch = async () => {
+    const slugs = [...selectedSlugs].filter((slug) => rows.some((r) => r.slug === slug));
+    if (slugs.length === 0 || !batch.profileAId || !batch.profileBId) return;
+    if (batch.profileAId === batch.profileBId) {
+      setBatchError('Choose two different profiles.');
+      return;
+    }
+    setApplyingBatch(true);
+    setBatchError(null);
+    try {
+      await api.batchRules({
+        repoSlugs: slugs,
+        profileAId: batch.profileAId,
+        profileBId: batch.profileBId,
+        enabled: true,
+        direction: batch.direction,
+        branchScope: batch.branchScope,
+        syncTags: true,
+        autoCreateMissing: batch.autoCreateMissing,
+      });
+      setSelectedSlugs(new Set());
+      onRefresh(false);
+    } catch (err) {
+      setBatchError(err instanceof Error ? err.message : 'Failed to apply sync rules.');
+    } finally {
+      setApplyingBatch(false);
+    }
+  };
 
   // Empty state: no servers connected yet
   if (profiles.length === 0) {
@@ -394,16 +528,20 @@ export function CompareView({
 
   const singleProfile = profiles.find((p) => p.id === profiles[0]?.id);
   const updatedAt = formatTime(compare?.fetchedAt);
+  const enabledRulesCount = summary?.enabledRules ?? 0;
 
   const filterTabs: Array<{ id: FilterTab; label: string; count: number }> = [
     { id: 'all', label: 'All', count: summary?.total ?? rows.length },
-    { id: 'missing', label: 'Missing', count: summary?.missingSome ?? 0 },
-    { id: 'diverged', label: 'Diverged', count: summary?.diverged ?? 0 },
+    { id: 'missing', label: 'Missing', count: missingRowCount },
+    { id: 'diverged', label: 'Diverged', count: divergedRowCount },
     { id: 'synced', label: 'In Sync', count: summary?.synced ?? 0 },
-    { id: 'enabled', label: 'Sync Enabled', count: enabledRuleRowCount },
+    { id: 'enabled', label: 'Enabled', count: enabledRuleRowCount },
   ];
 
-  const columnCount = 3 + activeProfiles.length;
+  const columnCount = 5 + activeProfiles.length;
+  const batchLabelA = shortProfileLabel(profiles, batch.profileAId);
+  const batchLabelB = shortProfileLabel(profiles, batch.profileBId);
+  const batchPairInvalid = !batch.profileAId || !batch.profileBId || batch.profileAId === batch.profileBId;
 
   return (
     <div className="h-full flex flex-col min-w-0 overflow-hidden">
@@ -495,7 +633,11 @@ export function CompareView({
 
         {/* Profile comparison strip */}
         {profiles.length >= 2 && (
-          <div className="mt-3 flex items-center gap-1.5 flex-wrap" role="group" aria-label="Profiles in comparison">
+          <div
+            className="mt-3 flex items-center gap-1.5 flex-wrap"
+            role="group"
+            aria-label="Profiles in comparison"
+          >
             {profiles.map((profile) => {
               const selected = selectedProfileIds.includes(profile.id);
               return (
@@ -520,7 +662,11 @@ export function CompareView({
                           border: '1px solid var(--border-strong)',
                         }
                   }
-                  title={selected ? 'Exclude this profile from the comparison' : 'Include this profile in the comparison'}
+                  title={
+                    selected
+                      ? 'Exclude this profile from the comparison'
+                      : 'Include this profile in the comparison'
+                  }
                 >
                   <ProviderIcon provider={profile.provider} size={13} className="shrink-0" />
                   <span>{profile.name}</span>
@@ -573,7 +719,7 @@ export function CompareView({
 
       {/* Filter bar */}
       <div
-        className="shrink-0 px-6 py-2.5 border-b flex items-center gap-3 flex-wrap"
+        className="shrink-0 px-6 py-2.5 border-b flex items-center gap-3"
         style={{ borderColor: 'var(--border)' }}
       >
         <div
@@ -591,11 +737,10 @@ export function CompareView({
                 role="tab"
                 aria-selected={active}
                 onClick={() => setFilterTab(tab.id)}
-                className="inline-flex items-center gap-1.5 h-8 px-3 text-[12.5px] font-medium transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 text-[12.5px] font-medium transition-colors cursor-pointer whitespace-nowrap"
                 style={{
                   background: active ? 'var(--bg)' : 'transparent',
                   color: active ? 'var(--fg)' : 'var(--fg-muted)',
-                  borderBottom: active ? 'none' : 'none',
                   boxShadow: active ? 'inset 0 0 0 1px var(--border)' : 'none',
                 }}
               >
@@ -606,64 +751,160 @@ export function CompareView({
           })}
         </div>
 
-        <div className="relative flex-1 min-w-[200px] max-w-sm">
+        <div className="relative flex-1 min-w-[140px] max-w-xs">
           <Search
             size={13}
             className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
             style={{ color: 'var(--fg-muted)' }}
           />
           <input
+            ref={searchRef}
             type="search"
-            className="gs-input !h-8 !pl-8"
-            placeholder="Filter by repository name or description…"
+            className="gs-input !h-8 !pl-8 !pr-7"
+            placeholder="Filter repositories…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             aria-label="Filter by repository name or description"
           />
+          <kbd
+            className="absolute right-2 top-1/2 -translate-y-1/2 px-1 rounded text-[10px] font-mono pointer-events-none"
+            style={{
+              border: '1px solid var(--border)',
+              background: 'var(--bg-subtle)',
+              color: 'var(--fg-muted)',
+            }}
+            aria-hidden="true"
+          >
+            /
+          </kbd>
         </div>
 
-        <div
-          className="flex items-center rounded-lg border overflow-hidden"
-          style={{ borderColor: 'var(--border)', background: 'var(--bg-subtle)' }}
-          role="group"
+        <select
+          className="gs-select !h-8 text-[12px] shrink-0"
+          value={privacyFilter}
+          onChange={(e) => setPrivacyFilter(e.target.value as PrivacyFilter)}
           aria-label="Filter by visibility"
+          title="Filter by visibility"
         >
-          {(
-            [
-              { id: 'any', label: 'All' },
-              { id: 'private', label: 'Private' },
-              { id: 'public', label: 'Public' },
-            ] as Array<{ id: PrivacyFilter; label: string }>
-          ).map((opt) => {
-            const active = privacyFilter === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setPrivacyFilter(opt.id)}
-                aria-pressed={active}
-                className="inline-flex items-center gap-1 h-8 px-2.5 text-[12px] font-medium transition-colors cursor-pointer whitespace-nowrap"
-                style={{
-                  background: active ? 'var(--bg)' : 'transparent',
-                  color: active ? 'var(--fg)' : 'var(--fg-muted)',
-                  boxShadow: active ? 'inset 0 0 0 1px var(--border)' : 'none',
-                }}
-              >
-                {opt.id === 'private' && <Lock size={11} />}
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
+          <option value="any">All visibility</option>
+          <option value="private">Private only</option>
+          <option value="public">Public only</option>
+        </select>
       </div>
+
+      {/* Batch sync-rule action bar */}
+      {selectedCount > 0 && profiles.length >= 2 && (
+        <div
+          className="shrink-0 mx-6 mt-3 rounded-lg border px-3 py-2 flex items-center gap-2 flex-wrap"
+          style={{ background: 'var(--accent-soft)', borderColor: 'var(--border-strong)' }}
+          role="toolbar"
+          aria-label="Batch sync rules"
+        >
+          <span
+            className="text-[12.5px] font-semibold whitespace-nowrap"
+            style={{ color: 'var(--accent-fg)' }}
+          >
+            {selectedCount} selected
+          </span>
+          <select
+            className="gs-select !h-8 text-[12px]"
+            value={batch.profileAId}
+            onChange={(e) => setBatch((prev) => ({ ...prev, profileAId: e.target.value }))}
+            aria-label="Profile A"
+          >
+            {profiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+          <select
+            className="gs-select !h-8 text-[12px]"
+            value={batch.profileBId}
+            onChange={(e) => setBatch((prev) => ({ ...prev, profileBId: e.target.value }))}
+            aria-label="Profile B"
+          >
+            {profiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+          <select
+            className="gs-select !h-8 text-[12px]"
+            value={batch.direction}
+            onChange={(e) => setBatch((prev) => ({ ...prev, direction: e.target.value as SyncDirection }))}
+            aria-label="Direction"
+          >
+            <option value="a_to_b">{`${batchLabelA} → ${batchLabelB}`}</option>
+            <option value="bidirectional">{`${batchLabelA} ↔ ${batchLabelB}`}</option>
+            <option value="b_to_a">{`${batchLabelB} → ${batchLabelA}`}</option>
+          </select>
+          <select
+            className="gs-select !h-8 text-[12px]"
+            value={batch.branchScope}
+            onChange={(e) => setBatch((prev) => ({ ...prev, branchScope: e.target.value as BranchScope }))}
+            aria-label="Branch scope"
+          >
+            <option value="all">All branches</option>
+            <option value="main_only">Main branch only</option>
+          </select>
+          <label
+            className="flex items-center gap-1.5 text-[12px] cursor-pointer whitespace-nowrap"
+            style={{ color: 'var(--fg-secondary)' }}
+          >
+            <input
+              type="checkbox"
+              className="h-3.5 w-3.5 accent-[var(--accent)] cursor-pointer"
+              checked={batch.autoCreateMissing}
+              onChange={(e) => setBatch((prev) => ({ ...prev, autoCreateMissing: e.target.checked }))}
+            />
+            Auto-create
+          </label>
+          <div className="flex-1 min-w-0" />
+          {batchError && (
+            <span className="text-[12px] truncate" style={{ color: 'var(--danger)' }} role="alert">
+              {batchError}
+            </span>
+          )}
+          <button type="button" className="gs-btn gs-btn-sm" onClick={clearSelection}>
+            Clear
+          </button>
+          <button
+            type="button"
+            className="gs-btn gs-btn-sm gs-btn-primary"
+            onClick={() => void handleApplyBatch()}
+            disabled={applyingBatch || batchPairInvalid}
+            title={
+              batchPairInvalid ? 'Choose two different profiles to sync between.' : 'Apply a sync rule to every selected repository'
+            }
+          >
+            {applyingBatch ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />}
+            Apply Sync Rule
+          </button>
+        </div>
+      )}
 
       {/* Comparison matrix */}
       <div className="flex-1 min-h-0 overflow-x-auto overflow-y-auto">
-        <table className="w-full border-collapse text-[13px]" style={{ minWidth: columnCount * 150 }}>
+        <table
+          className="w-full border-collapse text-[13px]"
+          style={{ minWidth: 615 + activeProfiles.length * 120 }}
+        >
           <thead className="sticky top-0 z-10">
             <tr style={{ background: 'var(--bg-subtle)', boxShadow: 'inset 0 -1px 0 var(--border)' }}>
+              <th className="w-9 px-2 py-2.5" scope="col">
+                <input
+                  type="checkbox"
+                  checked={allFilteredSelected}
+                  onChange={toggleAllFiltered}
+                  aria-label="Select all filtered repositories"
+                  title="Select all filtered repositories"
+                  className="h-3.5 w-3.5 accent-[var(--accent)] cursor-pointer"
+                />
+              </th>
               <th
-                className="text-left px-4 py-2.5 text-[11.5px] font-semibold uppercase tracking-wide whitespace-nowrap"
+                className="text-left px-3 py-2.5 text-[11.5px] font-semibold uppercase tracking-wide whitespace-nowrap"
                 style={{ color: 'var(--fg-muted)' }}
                 scope="col"
               >
@@ -672,37 +913,38 @@ export function CompareView({
               {activeProfiles.map((profile) => (
                 <th
                   key={profile.id}
-                  className="text-left px-3 py-2.5 text-[11.5px] font-semibold uppercase tracking-wide whitespace-nowrap"
+                  className="text-left min-w-[120px] px-3 py-2.5 text-[11.5px] font-semibold uppercase tracking-wide whitespace-nowrap"
                   style={{ color: 'var(--fg-muted)' }}
                   scope="col"
+                  title={`${profile.name} (@${profile.username || '?'})`}
                 >
                   <span className="inline-flex items-center gap-1.5">
                     <ProviderIcon provider={profile.provider} size={12} className="shrink-0" />
-                    <span className="font-semibold normal-case tracking-normal text-[12px]" style={{ color: 'var(--fg-secondary)' }}>
+                    <span
+                      className="font-semibold normal-case tracking-normal text-[12px]"
+                      style={{ color: 'var(--fg-secondary)' }}
+                    >
                       {profile.name}
-                    </span>
-                    <span className="font-mono text-[11px] normal-case tracking-normal opacity-70">
-                      @{profile.username || '?'}
                     </span>
                   </span>
                 </th>
               ))}
               <th
-                className="text-left px-3 py-2.5 text-[11.5px] font-semibold uppercase tracking-wide whitespace-nowrap"
+                className="text-left min-w-[140px] px-3 py-2.5 text-[11.5px] font-semibold uppercase tracking-wide whitespace-nowrap"
                 style={{ color: 'var(--fg-muted)' }}
                 scope="col"
               >
                 Diff
               </th>
               <th
-                className="text-left px-3 py-2.5 text-[11.5px] font-semibold uppercase tracking-wide whitespace-nowrap"
+                className="text-left min-w-[165px] px-3 py-2.5 text-[11.5px] font-semibold uppercase tracking-wide whitespace-nowrap"
                 style={{ color: 'var(--fg-muted)' }}
                 scope="col"
               >
                 Sync Rule
               </th>
               <th
-                className="text-right px-4 py-2.5 text-[11.5px] font-semibold uppercase tracking-wide whitespace-nowrap"
+                className="text-right w-[84px] px-3 py-2.5 text-[11.5px] font-semibold uppercase tracking-wide whitespace-nowrap"
                 style={{ color: 'var(--fg-muted)' }}
                 scope="col"
               >
@@ -745,51 +987,68 @@ export function CompareView({
             ) : (
               filteredRows.map((row) => {
                 const enabledRule = row.rules.find((rule) => rule.enabled);
+                const selected = selectedSlugs.has(row.slug);
                 return (
                   <tr
                     key={row.slug}
                     onClick={() => onSelectRepo(row)}
                     className="cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
                     style={{ boxShadow: 'inset 0 -1px 0 var(--border)' }}
+                    aria-selected={selected}
                   >
+                    {/* Selection */}
+                    <td className="w-9 px-2 py-2.5">
+                      <input
+                        type="checkbox"
+                        checked={selected}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => toggleRow(row.slug)}
+                        aria-label={`Select ${row.displayName}`}
+                        className="h-3.5 w-3.5 accent-[var(--accent)] cursor-pointer"
+                      />
+                    </td>
+
                     {/* Repository */}
-                    <td className="px-4 py-2.5 max-w-[340px]">
-                      <div className="font-medium text-[13px] truncate" style={{ color: 'var(--fg)' }}>
-                        {row.displayName}
-                      </div>
+                    <td className="px-3 py-2.5 min-w-[190px] max-w-[260px]">
                       <div className="flex items-center gap-1.5 min-w-0">
-                        {row.description && (
-                          <span
-                            className="text-[11.5px] truncate max-w-[260px]"
-                            style={{ color: 'var(--fg-muted)' }}
-                            title={row.description}
-                          >
-                            {row.description}
-                          </span>
-                        )}
+                        <span
+                          className="font-semibold text-[13px] truncate"
+                          style={{ color: 'var(--fg)' }}
+                        >
+                          {row.displayName}
+                        </span>
                         {row.hasPrivacyWarning && (
-                          <ToneBadge tone="warning">
-                            <TriangleAlert size={10} />
+                          <ToneBadge tone="warning" title="Private repo would be mirrored to a public-only host">
+                            <TriangleAlert size={10} className="shrink-0" />
                             Private → Public
                           </ToneBadge>
                         )}
                       </div>
+                      {row.description && (
+                        <div
+                          className="text-[11.5px] truncate"
+                          style={{ color: 'var(--fg-muted)' }}
+                          title={row.description}
+                        >
+                          {row.description}
+                        </div>
+                      )}
                     </td>
 
                     {/* One column per profile */}
                     {activeProfiles.map((profile) => (
-                      <td key={profile.id} className="px-3 py-2.5 whitespace-nowrap">
+                      <td key={profile.id} className="px-3 py-2.5 min-w-[120px] whitespace-nowrap">
                         <ProfileCell repo={row.presence[profile.id] ?? null} />
                       </td>
                     ))}
 
                     {/* Diff */}
-                    <td className="px-3 py-2.5 whitespace-nowrap">
-                      <DiffBadge row={row} profiles={activeProfiles} />
+                    <td className="px-3 py-2.5 min-w-[140px] whitespace-nowrap">
+                      <DiffCell row={row} profiles={activeProfiles} />
                     </td>
 
                     {/* Sync Rule */}
-                    <td className="px-3 py-2.5">
+                    <td className="px-3 py-2.5 min-w-[165px]">
                       {row.rules.length > 0 ? (
                         <div className="flex flex-col gap-1.5">
                           {row.rules.map((rule) => (
@@ -810,22 +1069,19 @@ export function CompareView({
                           ))}
                         </div>
                       ) : (
-                        <button
-                          type="button"
-                          className="gs-btn gs-btn-ghost gs-btn-sm"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onSelectRepo(row);
-                          }}
+                        <span
+                          className="text-[11.5px]"
+                          style={{ color: 'var(--fg-muted)' }}
+                          title="Open this repository to configure a sync rule"
                         >
-                          Configure…
-                        </button>
+                          No rule
+                        </span>
                       )}
                     </td>
 
                     {/* Action */}
-                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                      {enabledRule && (
+                    <td className="px-3 py-2.5 w-[84px] text-right whitespace-nowrap">
+                      {enabledRule ? (
                         <button
                           type="button"
                           className="gs-btn gs-btn-sm"
@@ -843,6 +1099,15 @@ export function CompareView({
                           )}
                           Sync
                         </button>
+                      ) : (
+                        <span
+                          className="inline-flex items-center justify-center w-full"
+                          style={{ color: 'var(--fg-muted)' }}
+                          title="Open details to configure sync"
+                          aria-hidden="true"
+                        >
+                          <ChevronRight size={15} />
+                        </span>
                       )}
                     </td>
                   </tr>

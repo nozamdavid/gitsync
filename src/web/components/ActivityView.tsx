@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -82,7 +82,15 @@ export function ActivityView({
   liveLogsByRun,
 }: ActivityViewProps) {
   const [expandedId, setExpandedId] = useState<string | null>(runs[0]?.id ?? null);
+  const autoExpandedRef = useRef(false);
   const [statusFilter, setStatusFilter] = useState<'all' | SyncRunStatus>('all');
+
+  useEffect(() => {
+    if (!autoExpandedRef.current && expandedId === null && runs.length > 0) {
+      autoExpandedRef.current = true;
+      setExpandedId(runs[0].id);
+    }
+  }, [runs, expandedId]);
 
   const profileMap = new Map(profiles.map((p) => [p.id, p]));
   const filtered =
@@ -276,19 +284,24 @@ export function ActivityView({
                                   {ch.ref}
                                 </span>
                                 <div className="flex items-center gap-2 font-mono text-[11.5px]">
-                                  {ch.oldSha && (
+                                  {ch.oldSha && ch.action !== 'deleted' && (
                                     <span style={{ color: 'var(--fg-muted)' }}>
                                       {ch.oldSha.slice(0, 7)} →
                                     </span>
                                   )}
-                                  {ch.newSha && (
+                                  {ch.action === 'deleted' && ch.oldSha && (
+                                    <span className="line-through" style={{ color: 'var(--fg-muted)' }}>
+                                      {ch.oldSha.slice(0, 7)}
+                                    </span>
+                                  )}
+                                  {ch.newSha && ch.action !== 'deleted' && (
                                     <span style={{ color: 'var(--fg)' }}>{ch.newSha.slice(0, 7)}</span>
                                   )}
                                   <span
                                     className="px-1.5 py-0.5 rounded font-sans font-medium"
                                     style={{
                                       background:
-                                        ch.action === 'conflict'
+                                        ch.action === 'conflict' || ch.action === 'deleted'
                                           ? 'var(--warning-soft)'
                                           : ch.action === 'error'
                                             ? 'var(--danger-soft)'
@@ -296,7 +309,7 @@ export function ActivityView({
                                               ? 'var(--bg-muted)'
                                               : 'var(--success-soft)',
                                       color:
-                                        ch.action === 'conflict'
+                                        ch.action === 'conflict' || ch.action === 'deleted'
                                           ? 'var(--warning)'
                                           : ch.action === 'error'
                                             ? 'var(--danger)'

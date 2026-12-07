@@ -1,18 +1,26 @@
 import type {
+  BatchSyncRuleInput,
   BranchDiffEntry,
   CompareResponse,
   CreateProfileInput,
+  DriftCheckResult,
   GhCliStatus,
   GitHubDeviceFlowPoll,
   GitHubDeviceFlowStart,
+  NotificationRecord,
   Profile,
   RemoteRepo,
   SyncEvent,
   SyncRule,
   SyncRun,
   TangledKnotInfo,
+  TelegramConfig,
+  TelegramConfigInput,
+  TelegramDetectedChat,
   UpdateProfileInput,
   UpsertSyncRuleInput,
+  WebhookConfig,
+  WebhookConfigInput,
 } from '../../shared/types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -143,9 +151,57 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }),
+  batchRules: (input: BatchSyncRuleInput) =>
+    request<{ rules: SyncRule[]; count: number }>('/api/rules/batch', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  exportRules: () =>
+    request<{ version: number; exportedAt: string; rules: unknown[] }>('/api/rules/export'),
+  importRules: (payload: { rules: unknown[] }) =>
+    request<{ imported: number; skipped: string[] }>('/api/rules/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   deleteRule: (id: string) =>
     request<{ deleted: boolean }>(`/api/rules/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+
+  // Notifications (Telegram & Drift Monitor)
+  getTelegramConfig: () => request<{ config: TelegramConfig }>('/api/notifications/telegram'),
+  updateTelegramConfig: (input: TelegramConfigInput) =>
+    request<{ config: TelegramConfig }>('/api/notifications/telegram', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  detectTelegramChats: (botToken?: string) =>
+    request<{ chats: TelegramDetectedChat[] }>('/api/notifications/telegram/detect-chat', {
+      method: 'POST',
+      body: JSON.stringify({ botToken }),
+    }),
+  sendTestTelegram: (input?: { botToken?: string; chatId?: string; messageThreadId?: string }) =>
+    request<{ ok: boolean; record: NotificationRecord; config: TelegramConfig }>(
+      '/api/notifications/telegram/test',
+      {
+        method: 'POST',
+        body: JSON.stringify(input ?? {}),
+      }
+    ),
+  runDriftCheck: (refresh = true) =>
+    request<DriftCheckResult>('/api/notifications/drift-check', {
+      method: 'POST',
+      body: JSON.stringify({ refresh }),
+    }),
+  listNotificationLog: (limit = 40) =>
+    request<{ notifications: NotificationRecord[] }>(`/api/notifications/log?limit=${limit}`),
+
+  // Incoming Webhooks
+  getWebhookConfig: () => request<{ config: WebhookConfig }>('/api/webhooks/config'),
+  updateWebhookConfig: (input: WebhookConfigInput) =>
+    request<{ config: WebhookConfig; generatedSecret?: string }>('/api/webhooks/config', {
+      method: 'PUT',
+      body: JSON.stringify(input),
     }),
 
   // Sync execution & runs

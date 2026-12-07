@@ -1,16 +1,16 @@
 import {
   Activity,
+  Bell,
   GitCompareArrows,
   Moon,
   Plus,
-  RefreshCw,
   Server,
   Sun,
 } from 'lucide-react';
 import type { Profile } from '../../shared/types';
 import { ProviderIcon } from './ProviderIcon';
 
-export type NavTab = 'compare' | 'profiles' | 'activity';
+export type NavTab = 'compare' | 'profiles' | 'activity' | 'settings';
 
 export interface SidebarProps {
   activeTab: NavTab;
@@ -19,8 +19,7 @@ export interface SidebarProps {
   issueCount: number;
   enabledRulesCount: number;
   runningCount: number;
-  runningAll: boolean;
-  onRunAll: () => void;
+  telegramEnabled: boolean;
   onAddProfile: () => void;
   dark: boolean;
   onToggleTheme: () => void;
@@ -33,8 +32,7 @@ export function Sidebar({
   issueCount,
   enabledRulesCount,
   runningCount,
-  runningAll,
-  onRunAll,
+  telegramEnabled,
   onAddProfile,
   dark,
   onToggleTheme,
@@ -44,7 +42,7 @@ export function Sidebar({
     label: string;
     icon: typeof GitCompareArrows;
     badge?: number | string;
-    badgeTone?: 'warning' | 'active' | 'neutral';
+    badgeTone?: 'warning' | 'active' | 'success' | 'neutral';
   }> = [
     {
       id: 'compare',
@@ -67,11 +65,18 @@ export function Sidebar({
       badge: runningCount > 0 ? `${runningCount} live` : undefined,
       badgeTone: 'active',
     },
+    {
+      id: 'settings',
+      label: 'Alerts & Settings',
+      icon: Bell,
+      badge: telegramEnabled ? 'On' : undefined,
+      badgeTone: 'success',
+    },
   ];
 
   return (
     <aside
-      className="flex flex-col shrink-0 w-[236px] border-r select-none"
+      className="flex flex-col shrink-0 w-[224px] border-r select-none"
       style={{
         background: 'var(--bg-subtle)',
         borderColor: 'var(--border)',
@@ -139,15 +144,21 @@ export function Sidebar({
                           color: 'var(--warning)',
                           border: '1px solid var(--warning-border)',
                         }
-                      : item.badgeTone === 'active'
+                      : item.badgeTone === 'success'
                         ? {
-                            background: 'var(--accent-soft)',
-                            color: 'var(--accent-fg)',
+                            background: 'var(--success-soft)',
+                            color: 'var(--success)',
+                            border: '1px solid var(--success-border)',
                           }
-                        : {
-                            background: 'var(--bg-muted)',
-                            color: 'var(--fg-secondary)',
-                          }
+                        : item.badgeTone === 'active'
+                          ? {
+                              background: 'var(--accent-soft)',
+                              color: 'var(--accent-fg)',
+                            }
+                          : {
+                              background: 'var(--bg-muted)',
+                              color: 'var(--fg-secondary)',
+                            }
                   }
                 >
                   {item.badge}
@@ -243,21 +254,29 @@ export function Sidebar({
         )}
       </div>
 
-      {/* Footer Quick Sync */}
-      <div className="p-3 border-t" style={{ borderColor: 'var(--border)' }}>
+      {/* Compact Status Footer (single primary CTA lives in CompareView header) */}
+      <div
+        className="px-3.5 py-3 border-t text-[11.5px] space-y-1"
+        style={{ borderColor: 'var(--border)', color: 'var(--fg-muted)' }}
+      >
+        <div className="flex items-center justify-between">
+          <span>Active sync rules</span>
+          <span className="font-mono font-medium tabular-nums" style={{ color: 'var(--fg)' }}>
+            {enabledRulesCount}
+          </span>
+        </div>
         <button
           type="button"
-          onClick={onRunAll}
-          disabled={enabledRulesCount === 0 || runningAll}
-          className="gs-btn gs-btn-primary w-full justify-center"
+          onClick={() => onSelectTab('settings')}
+          className="w-full flex items-center justify-between text-left cursor-pointer hover:underline"
+          style={{ color: 'var(--fg-muted)' }}
         >
-          <RefreshCw size={14} className={runningAll ? 'animate-spin' : ''} />
-          <span>
-            {runningAll
-              ? 'Syncing all…'
-              : enabledRulesCount > 0
-                ? `Sync All (${enabledRulesCount})`
-                : 'No Rules Enabled'}
+          <span>Telegram alerts</span>
+          <span
+            className="font-medium"
+            style={{ color: telegramEnabled ? 'var(--success)' : 'var(--fg-muted)' }}
+          >
+            {telegramEnabled ? 'Active' : 'Off'}
           </span>
         </button>
       </div>

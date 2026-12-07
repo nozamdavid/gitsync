@@ -139,6 +139,8 @@ describe('buildComparison', () => {
       targetVisibility: 'match_source',
       allowPublicMirror: false,
       forcePush: false,
+      pruneDeletedBranches: false,
+      syncDefaultBranch: false,
       intervalMinutes: 0,
       createdAt: '2026-01-01T00:00:00Z',
       updatedAt: '2026-01-01T00:00:00Z',
