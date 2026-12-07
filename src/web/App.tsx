@@ -214,8 +214,9 @@ export function App() {
         refresh: true,
         includeRefs,
       });
+      void loadRuns();
     },
-    [loadCompare, selectedProfileIds]
+    [loadCompare, loadRuns, selectedProfileIds]
   );
 
   const handleQuickToggleRule = useCallback(

@@ -52,6 +52,7 @@ interface BatchState {
   profileBId: string;
   direction: SyncDirection;
   branchScope: BranchScope;
+  intervalMinutes: number;
   autoCreateMissing: boolean;
 }
 
@@ -326,6 +327,7 @@ export function CompareView({
     profileBId: '',
     direction: 'a_to_b',
     branchScope: 'all',
+    intervalMinutes: 0,
     autoCreateMissing: true,
   });
   const [applyingBatch, setApplyingBatch] = useState(false);
@@ -464,6 +466,7 @@ export function CompareView({
         branchScope: batch.branchScope,
         syncTags: true,
         autoCreateMissing: batch.autoCreateMissing,
+        intervalMinutes: batch.intervalMinutes,
       });
       setSelectedSlugs(new Set());
       onRefresh(false);
@@ -848,6 +851,20 @@ export function CompareView({
           >
             <option value="all">All branches</option>
             <option value="main_only">Main branch only</option>
+          </select>
+          <select
+            className="gs-select !h-8 text-[12px]"
+            value={batch.intervalMinutes}
+            onChange={(e) =>
+              setBatch((prev) => ({ ...prev, intervalMinutes: Number(e.target.value) || 0 }))
+            }
+            aria-label="Sync schedule"
+          >
+            <option value={0}>Manual only</option>
+            <option value={15}>Every 15m</option>
+            <option value={30}>Every 30m</option>
+            <option value={60}>Every hour</option>
+            <option value={360}>Every 6h</option>
           </select>
           <label
             className="flex items-center gap-1.5 text-[12px] cursor-pointer whitespace-nowrap"
