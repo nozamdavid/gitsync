@@ -31,8 +31,6 @@ import type {
   ProfileCredentials,
   RemoteRepo,
   TangledKnotInfo,
-  TgCliAccount,
-  TgCliStatus,
 } from '../../shared/types.js';
 
 const execFileAsync = promisify(execFile);
@@ -102,108 +100,11 @@ async function fetchTgCliAccessToken(account?: string, forceRefresh = false): Pr
   }
 
   if (!token) {
-    throw new Error('tg CLI returned an empty access token. Run `tg auth login` on the server.');
+    throw new Error('tg CLI returned an empty access token. Sign in with ATProto OAuth instead.');
   }
   return token;
 }
 
-/** Detect whether the Tangled CLI (`tg`) is installed and signed in on this host. */
-export async function detectTgCli(): Promise<TgCliStatus> {
-  let accounts: TgCliAccount[] = [];
-  try {
-    const listOut = await execTg(['auth', 'list', '--json']);
-    if (listOut) {
-      const parsed = JSON.parse(listOut) as unknown;
-      if (Array.isArray(parsed)) {
-        accounts = parsed
-          .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
-          .map((a) => ({
-            did: String(a.did ?? ''),
-            handle: String(a.handle ?? ''),
-            active: Boolean(a.active),
-            method: typeof a.method === 'string' ? a.method : undefined,
-          }))
-          .filter((a) => a.did.length > 0 || a.handle.length > 0);
-      }
-    }
-  } catch (err) {
-    const e = err as { code?: string | number };
-    if (e.code === 'ENOENT') {
-      return { available: false, authenticated: false, accounts: [] };
-    }
-  }
-
-  try {
-    const statusOut = await execTg(['auth', 'status', '--json']);
-    const parsed = JSON.parse(statusOut) as {
-      authenticated?: boolean;
-      did?: string;
-      handle?: string;
-    };
-    const active = accounts.find((a) => a.active) ?? accounts[0];
-    const authenticated = Boolean(parsed.authenticated || active);
-    return {
-      available: true,
-      authenticated,
-      handle: parsed.handle || active?.handle,
-      did: parsed.did || active?.did,
-      accounts,
-    };
-  } catch (err) {
-    const e = err as { code?: string | number };
-    if (e.code === 'ENOENT') {
-      return { available: false, authenticated: false, accounts: [] };
-    }
-    const active = accounts.find((a) => a.active) ?? accounts[0];
-    return {
-      available: true,
-      authenticated: Boolean(active),
-      handle: active?.handle,
-      did: active?.did,
-      accounts,
-    };
-  }
-}
-
-/** Import an active or selected account session from the local `tg` CLI. */
-export async function getTgCliSession(account?: string): Promise<{
-  accessJwt: string;
-  did: string;
-  handle: string;
-  pdsUrl: string;
-  avatarUrl?: string;
-}> {
-  const status = await detectTgCli();
-  if (!status.available) {
-    throw new Error('tg CLI is not installed on this server. Install it from https://tgcli.wisp.place/.');
-  }
-  const chosen = account
-    ? status.accounts.find((a) => a.did === account || a.handle === account)
-    : status.accounts.find((a) => a.active) ?? status.accounts[0];
-
-  const targetAccount = account || chosen?.did || status.did || status.handle;
-  if (!targetAccount) {
-    throw new Error('tg CLI is not logged in. Run `tg auth login` on the server first.');
-  }
-
-  const accessJwt = await fetchTgCliAccessToken(targetAccount);
-  const identity = await resolveIdentity(
-    {
-      username: chosen?.handle || status.handle || targetAccount,
-      did: chosen?.did || status.did,
-      readOnly: false,
-    },
-    {}
-  );
-  const avatarUrl = await lookupAvatarUrl(identity.pdsUrl, identity.did);
-  return {
-    accessJwt,
-    did: identity.did,
-    handle: chosen?.handle || identity.handle || status.handle || identity.did,
-    pdsUrl: identity.pdsUrl,
-    avatarUrl,
-  };
-}
 import type {
   CreateRepoOptions,
   GitProvider,

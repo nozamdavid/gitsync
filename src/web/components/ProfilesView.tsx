@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, GitCompareArrows, Plus, Server, X } from 'lucide-react';
-import type { AuthUser, Profile, ProviderType, TgCliStatus } from '../../shared/types';
+import type { AuthUser, Profile, ProviderType } from '../../shared/types';
 import { api, type LocalSshKeyInfo } from '../lib/api';
 import { ProviderIcon } from './ProviderIcon';
 import { Chip, errorMessage } from './profiles/ui';
@@ -38,22 +38,17 @@ export function ProfilesView({
   const [provider, setProvider] = useState<ProviderType>(initialProvider ?? 'github');
   const [localKeys, setLocalKeys] = useState<LocalSshKeyInfo[]>([]);
   const [keysError, setKeysError] = useState<string | null>(null);
-  const [tgStatus, setTgStatus] = useState<TgCliStatus | null>(null);
-  const [tgDetecting, setTgDetecting] = useState(true);
-  const [tgDetectError, setTgDetectError] = useState<string | null>(null);
   const [banner, setBanner] = useState<Banner | null>(null);
 
   useEffect(() => {
     if (initialProvider) setProvider(initialProvider);
   }, [initialProvider]);
 
-  // Detect host-local SSH keys and tg CLI only for the server admin.
+  // Detect host-local SSH keys only for the server admin.
   useEffect(() => {
     if (!user.isAdmin) {
       setLocalKeys([]);
       setKeysError(null);
-      setTgStatus(null);
-      setTgDetecting(false);
       return;
     }
 
@@ -65,18 +60,6 @@ export function ProfilesView({
         if (!cancelled) setLocalKeys(res.keys);
       } catch (err) {
         if (!cancelled) setKeysError(errorMessage(err));
-      }
-    })();
-
-    void (async () => {
-      setTgDetecting(true);
-      try {
-        const status = await api.detectTgCli();
-        if (!cancelled) setTgStatus(status);
-      } catch (err) {
-        if (!cancelled) setTgDetectError(errorMessage(err));
-      } finally {
-        if (!cancelled) setTgDetecting(false);
       }
     })();
 
@@ -230,9 +213,6 @@ export function ProfilesView({
               )}
               {provider === 'tangled' && (
                 <TangledConnectForm
-                  tgStatus={tgStatus}
-                  tgDetecting={tgDetecting}
-                  tgDetectError={tgDetectError}
                   localKeys={localKeys}
                   onConnected={handleConnected}
                 />

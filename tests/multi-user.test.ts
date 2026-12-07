@@ -346,10 +346,7 @@ describe('Multi-user HTTP isolation & admin gating', () => {
       });
       expect(syncRuleCross.status).toBe(404);
 
-      // Admin gating on host CLI & SSH endpoints
-      expect(
-        (await app.request('/api/auth/tangled/tg-cli', { headers: { Cookie: cookieB } })).status
-      ).toBe(403);
+      // Admin gating on host SSH endpoint
       expect(
         (await app.request('/api/system/ssh-keys', { headers: { Cookie: cookieB } })).status
       ).toBe(403);

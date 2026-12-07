@@ -310,21 +310,6 @@ export interface SyncEvent {
   run?: SyncRun;
 }
 
-export interface TgCliAccount {
-  did: string;
-  handle: string;
-  active: boolean;
-  method?: string;
-}
-
-export interface TgCliStatus {
-  available: boolean;
-  authenticated: boolean;
-  handle?: string;
-  did?: string;
-  accounts: TgCliAccount[];
-}
-
 export interface GitHubDeviceFlowStart {
   deviceCode: string;
   userCode: string;

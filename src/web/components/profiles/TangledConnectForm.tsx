@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { CheckCircle2, Eye, Loader2, Server, ShieldCheck, Terminal } from 'lucide-react';
+import { useState, type FormEvent } from 'react';
+import { Eye, Loader2, Server, ShieldCheck } from 'lucide-react';
 import type {
   CreateProfileInput,
   TangledKnotInfo,
-  TgCliStatus,
   TransportMode,
 } from '../../../shared/types';
 import { api, type LocalSshKeyInfo } from '../../lib/api';
@@ -82,26 +81,15 @@ function TransportChoice({ transport, onTransportChange, sshKeyPath, onSshKeyPat
   );
 }
 
-/** Tangled.org connection panel: tg CLI import, ATProto app password with knot probing, or read-only public. */
+/** Tangled.org connection panel: ATProto app password with knot probing, or read-only public. */
 export function TangledConnectForm({
-  tgStatus,
-  tgDetecting,
-  tgDetectError,
   localKeys,
   onConnected,
 }: {
-  tgStatus: TgCliStatus | null;
-  tgDetecting: boolean;
-  tgDetectError: string | null;
   localKeys: LocalSshKeyInfo[];
   onConnected: (message: string) => Promise<void>;
 }) {
-  const [mode, setMode] = useState<'tg' | 'app' | 'public'>('app');
-  const autoSelectedRef = useRef(false);
-  const [selectedTgAccount, setSelectedTgAccount] = useState('');
-  const [tgProfileName, setTgProfileName] = useState('');
-  const [importingTg, setImportingTg] = useState(false);
-
+  const [mode, setMode] = useState<'app' | 'public'>('app');
   const [transport, setTransport] = useState<TransportMode>('https');
   const [sshKeyPath, setSshKeyPath] = useState('');
   const [appName, setAppName] = useState('Tangled');
@@ -118,16 +106,6 @@ export function TangledConnectForm({
   }>({ status: 'idle' });
   const { busy, error: formError, setError: setFormError, create } = useCreateProfile(onConnected);
 
-  // Auto-select `tg CLI` mode once detection finds a signed-in tg session on this server.
-  useEffect(() => {
-    if (tgStatus?.available && tgStatus.authenticated && !autoSelectedRef.current) {
-      autoSelectedRef.current = true;
-      setMode('tg');
-      const active = tgStatus.accounts.find((a) => a.active) ?? tgStatus.accounts[0];
-      setSelectedTgAccount(active?.did || tgStatus.did || '');
-    }
-  }, [tgStatus]);
-
   const knot = knotUrl.trim() || DEFAULT_KNOT;
 
   async function probeKnot() {
@@ -136,29 +114,6 @@ export function TangledConnectForm({
       setProbe({ status: 'ok', info: await api.probeTangledKnot(knot) });
     } catch (err) {
       setProbe({ status: 'error', error: errorMessage(err) });
-    }
-  }
-
-  async function submitTgImport(e: FormEvent) {
-    e.preventDefault();
-    setFormError(null);
-    setImportingTg(true);
-    try {
-      const res = await api.importTgCli({
-        account: selectedTgAccount || undefined,
-        name: tgProfileName.trim() || undefined,
-        knotUrl: knot,
-        transport,
-        sshKeyPath: transport === 'ssh' ? sshKeyPath || undefined : undefined,
-      });
-      setTgProfileName('');
-      await onConnected(
-        `Imported ${res.profile.name} (@${res.profile.username}) from local tg CLI. Session refreshes automatically via tg.`
-      );
-    } catch (err) {
-      setFormError(errorMessage(err));
-    } finally {
-      setImportingTg(false);
     }
   }
 
@@ -227,28 +182,15 @@ export function TangledConnectForm({
     </Field>
   );
 
-  const tgReady = Boolean(tgStatus?.available && tgStatus.authenticated);
-
   return (
     <div className="space-y-4">
       <p className="text-[12.5px] leading-relaxed text-[var(--fg-secondary)]">
-        Connect Tangled by importing an active <code className="font-mono">tg</code> CLI login on
-        this server, entering an ATProto App Password, or inspecting a public handle.{' '}
-        <ExternalLink href="https://tgcli.wisp.place/">tg CLI</ExternalLink>
-        {' · '}
+        Your signed-in ATProto account is linked to Tangled automatically. Add another Tangled
+        account below with an ATProto App Password, or inspect any public handle read-only.{' '}
         <ExternalLink href="https://bsky.app/settings/app-passwords">Create an App Password</ExternalLink>
       </p>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
-        <OptionCard
-          active={mode === 'tg'}
-          title="tg CLI"
-          description={tgReady ? `Signed in as @${tgStatus?.handle}` : 'Import server tg login'}
-          onClick={() => {
-            setMode('tg');
-            setFormError(null);
-          }}
-        />
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
         <OptionCard
           active={mode === 'app'}
           title="ATProto App Password"
@@ -268,106 +210,6 @@ export function TangledConnectForm({
           }}
         />
       </div>
-
-      {mode === 'tg' && (
-        <div className="space-y-3">
-          {tgDetecting ? (
-            <div className="flex items-center gap-2 text-[12.5px] text-[var(--fg-muted)] py-2">
-              <Loader2 size={14} className="animate-spin" />
-              Checking for local tg CLI session…
-            </div>
-          ) : tgDetectError ? (
-            <FormError message={tgDetectError} />
-          ) : tgReady && tgStatus ? (
-            <form onSubmit={(e) => void submitTgImport(e)} className="space-y-3">
-              <div className="flex items-start gap-2.5 rounded-[7px] border border-[var(--success-border)] bg-[var(--success-soft)] px-3 py-2.5">
-                <CheckCircle2 size={15} className="shrink-0 mt-0.5 text-[var(--success)]" />
-                <div className="min-w-0 text-[12.5px]">
-                  <div className="font-medium text-[var(--fg)]">
-                    Detected local <code className="font-mono">tg</code> CLI signed in as{' '}
-                    <span className="font-mono">@{tgStatus.handle}</span>
-                  </div>
-                  <div className="text-[11.5px] font-mono text-[var(--fg-secondary)] truncate mt-0.5">
-                    {tgStatus.did}
-                  </div>
-                  <div className="text-[11.5px] text-[var(--fg-secondary)] mt-0.5">
-                    GitSync refreshes short-lived access tokens on demand via{' '}
-                    <code className="font-mono">tg auth token</code> — works with both OAuth and
-                    app-password <code className="font-mono">tg</code> logins.
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                {tgStatus.accounts.length > 1 && (
-                  <Field label="tg account" htmlFor="tg-account">
-                    <select
-                      id="tg-account"
-                      className="gs-select w-full font-mono"
-                      value={selectedTgAccount}
-                      onChange={(e) => setSelectedTgAccount(e.target.value)}
-                    >
-                      {tgStatus.accounts.map((acc) => (
-                        <option key={acc.did} value={acc.did}>
-                          @{acc.handle} {acc.active ? '(active)' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
-                )}
-                <TextField
-                  id="tg-name"
-                  label="Profile label"
-                  value={tgProfileName}
-                  onChange={setTgProfileName}
-                  placeholder={`Tangled (${tgStatus.handle})`}
-                  hint="Optional."
-                />
-                {knotInput}
-              </div>
-
-              <TransportChoice
-                transport={transport}
-                onTransportChange={setTransport}
-                sshKeyPath={sshKeyPath}
-                onSshKeyPathChange={setSshKeyPath}
-                localKeys={localKeys}
-              />
-
-              <FormError message={formError} />
-              <SubmitButton
-                busy={importingTg}
-                busyLabel="Importing from tg CLI…"
-                label="Import from tg CLI"
-                icon={<Terminal size={14} />}
-              />
-            </form>
-          ) : (
-            <div className="rounded-[7px] border border-[var(--border)] bg-[var(--bg-subtle)] p-4 space-y-2 text-[12.5px]">
-              <div className="font-medium text-[var(--fg)]">
-                {tgStatus?.available
-                  ? 'tg CLI is installed on this server, but not signed in.'
-                  : 'tg CLI was not found on this server.'}
-              </div>
-              <p className="text-[var(--fg-secondary)] m-0">
-                {tgStatus?.available ? (
-                  <>
-                    Run <code className="font-mono px-1 py-0.5 rounded bg-[var(--bg-muted)]">tg auth login</code> on
-                    the host where GitSync runs, then refresh this page.
-                  </>
-                ) : (
-                  <>
-                    Install <code className="font-mono">tg</code> from{' '}
-                    <ExternalLink href="https://tgcli.wisp.place/">tgcli.wisp.place</ExternalLink>{' '}
-                    and run <code className="font-mono">tg auth login</code>, or use an ATProto App
-                    Password instead.
-                  </>
-                )}
-              </p>
-            </div>
-          )}
-        </div>
-      )}
 
       {mode === 'app' && (
         <form onSubmit={(e) => void submitApp(e)} className="space-y-3">

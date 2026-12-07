@@ -11,8 +11,6 @@ import {
 } from '../providers/github.js';
 import { getProvider } from '../providers/index.js';
 import {
-  detectTgCli,
-  getTgCliSession,
   listTangledSshKeys,
   probeTangledKnot,
   registerTangledSshKey,
@@ -265,69 +263,6 @@ export function createProfilesRouter(db: Db): Hono<AppEnv> {
   });
 
   // --- Tangled Helpers ---
-
-  app.get('/auth/tangled/tg-cli', async (c) => {
-    const user = getRequestUser(c);
-    if (!user.isAdmin) {
-      return c.json({ error: 'Host tg CLI access is restricted to the server admin.' }, 403);
-    }
-    const status = await detectTgCli();
-    return c.json(status);
-  });
-
-  app.post('/auth/tangled/tg-cli/import', async (c) => {
-    const user = getRequestUser(c);
-    if (!user.isAdmin) {
-      return c.json({ error: 'Host tg CLI import is restricted to the server admin.' }, 403);
-    }
-    const body = (await c.req.json().catch(() => ({}))) as {
-      account?: string;
-      name?: string;
-      knotUrl?: string;
-      transport?: 'https' | 'ssh';
-      sshKeyPath?: string;
-    };
-    try {
-      const session = await getTgCliSession(body.account?.trim() || undefined);
-      const created = db.createProfile(
-        {
-          name: body.name?.trim() || `Tangled (${session.handle})`,
-          provider: 'tangled',
-          username: session.handle,
-          knotUrl: body.knotUrl?.trim() || 'https://knot1.tangled.sh',
-          transport: body.transport ?? 'https',
-          sshKeyPath: body.sshKeyPath?.trim() || undefined,
-          readOnly: false,
-        },
-        {
-          authSource: 'tg-cli',
-          tgAccount: session.did,
-          accessJwt: session.accessJwt,
-          did: session.did,
-          pdsUrl: session.pdsUrl,
-        },
-        user.id
-      );
-      const updated =
-        db.updateProfile(
-          created.id,
-          {
-            did: session.did,
-            avatarUrl: session.avatarUrl ?? null,
-            lastVerifiedAt: new Date().toISOString(),
-            lastError: null,
-          },
-          undefined,
-          user.id
-        ) ?? created;
-      return c.json({ profile: updated }, 201);
-    } catch (err) {
-      return c.json(
-        { error: err instanceof Error ? err.message : 'Failed to import session from tg CLI.' },
-        400
-      );
-    }
-  });
 
   app.post('/auth/tangled/probe-knot', async (c) => {
     const body = (await c.req.json()) as { knotUrl?: string };
