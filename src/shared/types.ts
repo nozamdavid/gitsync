@@ -121,6 +121,10 @@ export interface SyncRule {
   allowPublicMirror: boolean;
   /** Only valid for one-way directions ('a_to_b' or 'b_to_a') */
   forcePush: boolean;
+  /** One-way only: delete branches on target that no longer exist on source (never deletes default branch) */
+  pruneDeletedBranches: boolean;
+  /** One-way only: align target's default branch with source when supported */
+  syncDefaultBranch: boolean;
   /** Auto-sync interval in minutes (0 = manual only) */
   intervalMinutes: number;
   lastRunAt?: string;
@@ -146,6 +150,26 @@ export interface UpsertSyncRuleInput {
   targetVisibility?: TargetVisibility;
   allowPublicMirror?: boolean;
   forcePush?: boolean;
+  pruneDeletedBranches?: boolean;
+  syncDefaultBranch?: boolean;
+  intervalMinutes?: number;
+}
+
+export interface BatchSyncRuleInput {
+  repoSlugs: string[];
+  profileAId: string;
+  profileBId: string;
+  enabled: boolean;
+  direction: SyncDirection;
+  branchScope: BranchScope;
+  branches?: string[];
+  syncTags?: boolean;
+  autoCreateMissing?: boolean;
+  targetVisibility?: TargetVisibility;
+  allowPublicMirror?: boolean;
+  forcePush?: boolean;
+  pruneDeletedBranches?: boolean;
+  syncDefaultBranch?: boolean;
   intervalMinutes?: number;
 }
 
@@ -171,6 +195,9 @@ export interface RepoComparisonRow {
   presence: Record<string, RemoteRepo | null>;
   presentCount: number;
   missingProfileIds: string[];
+  hasMissing: boolean;
+  hasDiverged: boolean;
+  divergedBranchCount: number;
   diffStatus: RepoDiffStatus;
   /** Summary of branch differences if refs were fetched */
   branchDiffs: BranchDiffEntry[];
@@ -198,7 +225,15 @@ export type SyncRunStatus = 'running' | 'success' | 'partial' | 'conflict' | 'er
 
 export interface SyncRefChange {
   ref: string;
-  action: 'pushed' | 'created' | 'fast_forwarded' | 'up_to_date' | 'conflict' | 'skipped' | 'error';
+  action:
+    | 'pushed'
+    | 'created'
+    | 'fast_forwarded'
+    | 'deleted'
+    | 'up_to_date'
+    | 'conflict'
+    | 'skipped'
+    | 'error';
   fromProfileId: string;
   toProfileId: string;
   oldSha?: string;
@@ -261,3 +296,87 @@ export interface TangledKnotInfo {
   version: string;
   capabilities: string[];
 }
+
+export interface TelegramConfig {
+  enabled: boolean;
+  hasBotToken: boolean;
+  chatId: string;
+  messageThreadId?: string;
+  notifyOnDrift: boolean;
+  notifyOnConflict: boolean;
+  notifyOnError: boolean;
+  notifyOnSuccess: boolean;
+  notifyOnResolved: boolean;
+  driftCheckIntervalMinutes: number;
+  cooldownMinutes: number;
+  lastDriftCheckAt?: string;
+  lastNotificationAt?: string;
+  lastError?: string;
+}
+
+export interface TelegramConfigInput {
+  enabled?: boolean;
+  botToken?: string;
+  chatId?: string;
+  messageThreadId?: string;
+  notifyOnDrift?: boolean;
+  notifyOnConflict?: boolean;
+  notifyOnError?: boolean;
+  notifyOnSuccess?: boolean;
+  notifyOnResolved?: boolean;
+  driftCheckIntervalMinutes?: number;
+  cooldownMinutes?: number;
+}
+
+export interface TelegramDetectedChat {
+  chatId: string;
+  type: string;
+  title: string;
+  username?: string;
+  messageThreadId?: string;
+}
+
+export type NotificationKind = 'drift' | 'conflict' | 'error' | 'success' | 'resolved' | 'test';
+
+export interface NotificationRecord {
+  id: string;
+  channel: 'telegram';
+  kind: NotificationKind;
+  repoSlug?: string;
+  fingerprint?: string;
+  message: string;
+  status: 'sent' | 'failed' | 'suppressed';
+  error?: string;
+  createdAt: string;
+}
+
+export interface DriftItem {
+  repoSlug: string;
+  ruleId?: string;
+  kind: 'diverged' | 'missing';
+  detail: string;
+  fingerprint: string;
+}
+
+export interface DriftCheckResult {
+  checkedAt: string;
+  drifted: DriftItem[];
+  resolvedSlugs: string[];
+  notificationsSent: number;
+  notificationsSuppressed: number;
+  errors: string[];
+}
+
+export interface WebhookConfig {
+  enabled: boolean;
+  hasSecret: boolean;
+  lastTriggeredAt?: string;
+  lastRepoSlug?: string;
+}
+
+export interface WebhookConfigInput {
+  enabled?: boolean;
+  secret?: string;
+  rotateSecret?: boolean;
+}
+

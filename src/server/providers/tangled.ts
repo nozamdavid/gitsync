@@ -1581,6 +1581,50 @@ export async function registerTangledSshKey(
 }
 
 // ---------------------------------------------------------------------------
+// Set default branch
+// ---------------------------------------------------------------------------
+
+async function setDefaultBranch(
+  profile: Profile,
+  credentials: ProfileCredentials,
+  repo: RemoteRepo,
+  branch: string
+): Promise<{ updatedCredentials?: Partial<ProfileCredentials> }> {
+  if (profile.readOnly) {
+    throw new Error('Tangled: read-only profile cannot update default branch');
+  }
+  const repoDid = repo.meta?.repoDid || repo.remoteId;
+  const knotUrl = normalizeBaseUrl(repo.meta?.knotUrl || profile.knotUrl) || DEFAULT_KNOT_URL;
+  const knot = await probeTangledKnot(knotUrl);
+  const session = await ensureSession(profile, credentials);
+  const serviceJwt = await getServiceAuthToken(
+    session.pdsUrl,
+    session.accessJwt,
+    knot.did,
+    'org.tangled.git.setDefaultBranch'
+  );
+  await requestJson(
+    xrpcUrl(knotUrl, 'org.tangled.git.setDefaultBranch'),
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${serviceJwt}`,
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify({ repo: repoDid, branch }),
+    },
+    `setDefaultBranch ${repoDid} -> ${branch}`
+  );
+  return {
+    updatedCredentials:
+      Object.keys(session.updatedCredentials).length > 0
+        ? session.updatedCredentials
+        : undefined,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Provider export
 // ---------------------------------------------------------------------------
 
@@ -1590,5 +1634,6 @@ export const tangledProvider: GitProvider = {
   listRepos,
   getRepoRefs,
   createRepo,
+  setDefaultBranch,
   getGitTransportAuth,
 };

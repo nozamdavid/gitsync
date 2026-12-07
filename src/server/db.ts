@@ -5,6 +5,7 @@ import path from 'node:path';
 import { decryptJson, encryptJson, getDataDir } from './crypto.js';
 import type {
   CreateProfileInput,
+  NotificationRecord,
   Profile,
   ProfileCredentials,
   SyncRule,
@@ -52,6 +53,8 @@ CREATE TABLE IF NOT EXISTS sync_rules (
   target_visibility TEXT NOT NULL DEFAULT 'match_source',
   allow_public_mirror INTEGER NOT NULL DEFAULT 0,
   force_push INTEGER NOT NULL DEFAULT 0,
+  prune_deleted_branches INTEGER NOT NULL DEFAULT 0,
+  sync_default_branch INTEGER NOT NULL DEFAULT 0,
   interval_minutes INTEGER NOT NULL DEFAULT 0,
   last_run_at TEXT,
   last_status TEXT,
@@ -83,6 +86,33 @@ CREATE TABLE IF NOT EXISTS repo_cache (
   profile_id TEXT PRIMARY KEY,
   repos_json TEXT NOT NULL,
   fetched_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  encrypted INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notification_log (
+  id TEXT PRIMARY KEY,
+  channel TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  repo_slug TEXT,
+  fingerprint TEXT,
+  message TEXT NOT NULL,
+  status TEXT NOT NULL,
+  error TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notification_log_created ON notification_log (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS drift_state (
+  repo_slug TEXT PRIMARY KEY,
+  fingerprint TEXT NOT NULL,
+  last_alerted_at TEXT NOT NULL,
+  resolved_at TEXT
 );
 `;
 
@@ -123,6 +153,17 @@ export interface Db {
   saveRepoCache(profileId: string, repos: RemoteRepo[]): void;
   getRepoCache(profileId: string): { repos: RemoteRepo[]; fetchedAt: string } | null;
 
+  getSetting<T>(key: string): T | null;
+  setSetting<T>(key: string, value: T, encrypted?: boolean): void;
+
+  insertNotification(record: NotificationRecord): NotificationRecord;
+  listNotifications(limit?: number): NotificationRecord[];
+
+  getDriftState(repoSlug: string): { repoSlug: string; fingerprint: string; lastAlertedAt: string; resolvedAt?: string } | null;
+  listActiveDriftStates(): Array<{ repoSlug: string; fingerprint: string; lastAlertedAt: string }>;
+  upsertDriftState(repoSlug: string, fingerprint: string, lastAlertedAt: string): void;
+  markDriftResolved(repoSlug: string, resolvedAt: string): void;
+
   close(): void;
 }
 
@@ -138,6 +179,17 @@ export function createDb(dataDir?: string): Db {
   sqlite.exec('PRAGMA journal_mode = WAL;');
   sqlite.exec('PRAGMA foreign_keys = ON;');
   sqlite.exec(SCHEMA);
+
+  // Safe additive column migrations for existing databases
+  const ruleCols = (sqlite.prepare('PRAGMA table_info(sync_rules)').all() as unknown as Array<{ name: string }>).map(
+    (c) => c.name
+  );
+  if (!ruleCols.includes('prune_deleted_branches')) {
+    sqlite.exec('ALTER TABLE sync_rules ADD COLUMN prune_deleted_branches INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!ruleCols.includes('sync_default_branch')) {
+    sqlite.exec('ALTER TABLE sync_rules ADD COLUMN sync_default_branch INTEGER NOT NULL DEFAULT 0;');
+  }
 
   const now = () => new Date().toISOString();
 
@@ -338,6 +390,8 @@ export function createDb(dataDir?: string): Db {
     target_visibility: string;
     allow_public_mirror: number;
     force_push: number;
+    prune_deleted_branches: number;
+    sync_default_branch: number;
     interval_minutes: number;
     last_run_at: string | null;
     last_status: string | null;
@@ -363,6 +417,8 @@ export function createDb(dataDir?: string): Db {
       targetVisibility: row.target_visibility as SyncRule['targetVisibility'],
       allowPublicMirror: Boolean(row.allow_public_mirror),
       forcePush: Boolean(row.force_push),
+      pruneDeletedBranches: Boolean(row.prune_deleted_branches),
+      syncDefaultBranch: Boolean(row.sync_default_branch),
       intervalMinutes: row.interval_minutes,
       lastRunAt: row.last_run_at ?? undefined,
       lastStatus: (row.last_status as SyncRunStatus | null) ?? undefined,
@@ -391,8 +447,31 @@ export function createDb(dataDir?: string): Db {
 
   const upsertSyncRule = (input: UpsertSyncRuleInput): SyncRule => {
     const timestamp = now();
-    if (input.id) {
-      const existing = getRuleRow(input.id);
+    const normalizedSlug = input.repoSlug.trim().toLowerCase();
+    const isBidi = input.direction === 'bidirectional';
+    const safeForcePush = isBidi ? 0 : (input.forcePush ?? false) ? 1 : 0;
+    const safePrune = isBidi ? 0 : (input.pruneDeletedBranches ?? false) ? 1 : 0;
+    const safeSyncDef = isBidi ? 0 : (input.syncDefaultBranch ?? false) ? 1 : 0;
+
+    let targetId = input.id;
+    if (!targetId) {
+      const existingByPair = sqlite
+        .prepare(
+          `SELECT id FROM sync_rules
+           WHERE repo_slug = ?
+             AND ((profile_a_id = ? AND profile_b_id = ?) OR (profile_a_id = ? AND profile_b_id = ?))
+           LIMIT 1`
+        )
+        .get(normalizedSlug, input.profileAId, input.profileBId, input.profileBId, input.profileAId) as
+        | { id: string }
+        | undefined;
+      if (existingByPair) {
+        targetId = existingByPair.id;
+      }
+    }
+
+    if (targetId) {
+      const existing = getRuleRow(targetId);
       if (existing) {
         sqlite
           .prepare(
@@ -400,11 +479,12 @@ export function createDb(dataDir?: string): Db {
               repo_slug = ?, profile_a_id = ?, profile_b_id = ?, repo_name_a = ?, repo_name_b = ?,
               enabled = ?, direction = ?, branch_scope = ?, branches_json = ?, sync_tags = ?,
               auto_create_missing = ?, target_visibility = ?, allow_public_mirror = ?,
-              force_push = ?, interval_minutes = ?, updated_at = ?
+              force_push = ?, prune_deleted_branches = ?, sync_default_branch = ?,
+              interval_minutes = ?, updated_at = ?
             WHERE id = ?`
           )
           .run(
-            input.repoSlug.toLowerCase(),
+            normalizedSlug,
             input.profileAId,
             input.profileBId,
             input.repoNameA ?? null,
@@ -417,28 +497,31 @@ export function createDb(dataDir?: string): Db {
             (input.autoCreateMissing ?? true) ? 1 : 0,
             input.targetVisibility ?? 'match_source',
             (input.allowPublicMirror ?? false) ? 1 : 0,
-            (input.forcePush ?? false) ? 1 : 0,
+            safeForcePush,
+            safePrune,
+            safeSyncDef,
             input.intervalMinutes ?? 0,
             timestamp,
-            input.id
+            targetId
           );
-        const updated = getRuleRow(input.id);
+        const updated = getRuleRow(targetId);
         if (updated) return rowToRule(updated);
       }
     }
-    const id = input.id ?? randomUUID();
+    const id = targetId ?? randomUUID();
     sqlite
       .prepare(
         `INSERT INTO sync_rules
           (id, repo_slug, profile_a_id, profile_b_id, repo_name_a, repo_name_b, enabled,
            direction, branch_scope, branches_json, sync_tags, auto_create_missing,
-           target_visibility, allow_public_mirror, force_push, interval_minutes,
+           target_visibility, allow_public_mirror, force_push, prune_deleted_branches,
+           sync_default_branch, interval_minutes,
            last_run_at, last_status, last_message, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
-        input.repoSlug.toLowerCase(),
+        normalizedSlug,
         input.profileAId,
         input.profileBId,
         input.repoNameA ?? null,
@@ -451,7 +534,9 @@ export function createDb(dataDir?: string): Db {
         (input.autoCreateMissing ?? true) ? 1 : 0,
         input.targetVisibility ?? 'match_source',
         (input.allowPublicMirror ?? false) ? 1 : 0,
-        (input.forcePush ?? false) ? 1 : 0,
+        safeForcePush,
+        safePrune,
+        safeSyncDef,
         input.intervalMinutes ?? 0,
         null,
         null,
@@ -608,6 +693,133 @@ export function createDb(dataDir?: string): Db {
     return { repos: JSON.parse(row.repos_json) as RemoteRepo[], fetchedAt: row.fetched_at };
   };
 
+  // ---------- app settings ----------
+
+  const getSetting = <T>(key: string): T | null => {
+    const row = sqlite
+      .prepare('SELECT value_json, encrypted FROM app_settings WHERE key = ?')
+      .get(key) as { value_json: string; encrypted: number } | undefined;
+    if (!row) return null;
+    try {
+      if (row.encrypted) {
+        return decryptJson<T>(row.value_json, keyDir);
+      }
+      return JSON.parse(row.value_json) as T;
+    } catch {
+      return null;
+    }
+  };
+
+  const setSetting = <T>(key: string, value: T, encrypted = false): void => {
+    const serialized = encrypted ? encryptJson(value, keyDir) : JSON.stringify(value);
+    sqlite
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, encrypted, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (key) DO UPDATE SET
+           value_json = excluded.value_json,
+           encrypted = excluded.encrypted,
+           updated_at = excluded.updated_at`
+      )
+      .run(key, serialized, encrypted ? 1 : 0, now());
+  };
+
+  // ---------- notification log & drift state ----------
+
+  interface NotifRow {
+    id: string;
+    channel: string;
+    kind: string;
+    repo_slug: string | null;
+    fingerprint: string | null;
+    message: string;
+    status: string;
+    error: string | null;
+    created_at: string;
+  }
+
+  const insertNotification = (record: NotificationRecord): NotificationRecord => {
+    sqlite
+      .prepare(
+        `INSERT INTO notification_log (id, channel, kind, repo_slug, fingerprint, message, status, error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        record.id,
+        record.channel,
+        record.kind,
+        record.repoSlug ?? null,
+        record.fingerprint ?? null,
+        record.message,
+        record.status,
+        record.error ?? null,
+        record.createdAt
+      );
+    return record;
+  };
+
+  const listNotifications = (limit = 50): NotificationRecord[] => {
+    const rows = sqlite
+      .prepare('SELECT * FROM notification_log ORDER BY created_at DESC LIMIT ?')
+      .all(Math.max(1, limit)) as unknown as NotifRow[];
+    return rows.map((r) => ({
+      id: r.id,
+      channel: 'telegram',
+      kind: r.kind as NotificationRecord['kind'],
+      repoSlug: r.repo_slug ?? undefined,
+      fingerprint: r.fingerprint ?? undefined,
+      message: r.message,
+      status: r.status as NotificationRecord['status'],
+      error: r.error ?? undefined,
+      createdAt: r.created_at,
+    }));
+  };
+
+  const getDriftState = (repoSlug: string) => {
+    const row = sqlite
+      .prepare('SELECT repo_slug, fingerprint, last_alerted_at, resolved_at FROM drift_state WHERE repo_slug = ?')
+      .get(repoSlug.toLowerCase()) as
+      | { repo_slug: string; fingerprint: string; last_alerted_at: string; resolved_at: string | null }
+      | undefined;
+    if (!row) return null;
+    return {
+      repoSlug: row.repo_slug,
+      fingerprint: row.fingerprint,
+      lastAlertedAt: row.last_alerted_at,
+      resolvedAt: row.resolved_at ?? undefined,
+    };
+  };
+
+  const listActiveDriftStates = () => {
+    const rows = sqlite
+      .prepare('SELECT repo_slug, fingerprint, last_alerted_at FROM drift_state WHERE resolved_at IS NULL')
+      .all() as unknown as Array<{ repo_slug: string; fingerprint: string; last_alerted_at: string }>;
+    return rows.map((r) => ({
+      repoSlug: r.repo_slug,
+      fingerprint: r.fingerprint,
+      lastAlertedAt: r.last_alerted_at,
+    }));
+  };
+
+  const upsertDriftState = (repoSlug: string, fingerprint: string, lastAlertedAt: string): void => {
+    sqlite
+      .prepare(
+        `INSERT INTO drift_state (repo_slug, fingerprint, last_alerted_at, resolved_at)
+         VALUES (?, ?, ?, NULL)
+         ON CONFLICT (repo_slug) DO UPDATE SET
+           fingerprint = excluded.fingerprint,
+           last_alerted_at = excluded.last_alerted_at,
+           resolved_at = NULL`
+      )
+      .run(repoSlug.toLowerCase(), fingerprint, lastAlertedAt);
+  };
+
+  const markDriftResolved = (repoSlug: string, resolvedAt: string): void => {
+    sqlite
+      .prepare('UPDATE drift_state SET resolved_at = ? WHERE repo_slug = ?')
+      .run(resolvedAt, repoSlug.toLowerCase());
+  };
+
   return {
     listProfiles,
     getProfile,
@@ -626,6 +838,14 @@ export function createDb(dataDir?: string): Db {
     getSyncRun,
     saveRepoCache,
     getRepoCache,
+    getSetting,
+    setSetting,
+    insertNotification,
+    listNotifications,
+    getDriftState,
+    listActiveDriftStates,
+    upsertDriftState,
+    markDriftResolved,
     close: () => sqlite.close(),
   };
 }

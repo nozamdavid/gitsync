@@ -68,6 +68,14 @@ export interface GitProvider {
     options: CreateRepoOptions
   ): Promise<{ repo: RemoteRepo; updatedCredentials?: Partial<ProfileCredentials> }>;
 
+  /** Optional: update a repository's default branch on the remote server */
+  setDefaultBranch?(
+    profile: Profile,
+    credentials: ProfileCredentials,
+    repo: RemoteRepo,
+    branch: string
+  ): Promise<{ updatedCredentials?: Partial<ProfileCredentials> }>;
+
   /** Build git CLI transport authentication for fetching or pushing to a repo */
   getGitTransportAuth(
     profile: Profile,

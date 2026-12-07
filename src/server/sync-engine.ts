@@ -31,6 +31,45 @@ export interface SyncEngineDeps {
   db: GitSyncDb;
   dataDir?: string;
   resolveProvider?: (type: Profile['provider']) => GitProvider;
+  onRunFinished?: (run: SyncRun) => void | Promise<void>;
+}
+
+export function diagnoseGitError(stderr: string): string | null {
+  const s = stderr.toLowerCase();
+  if (s.includes('protected branch') || s.includes('gh006') || s.includes('pre-receive hook declined')) {
+    return 'Target branch is protected. Adjust branch protection rules or use a token with bypass rights.';
+  }
+  if (s.includes('non-fast-forward') || s.includes('fetch first') || s.includes('[rejected]')) {
+    return 'Target branch has commits not present on source. Merge locally or enable force-push (one-way only).';
+  }
+  if (s.includes('permission denied (publickey)') || s.includes('host key verification failed')) {
+    return 'SSH authentication failed. Verify the SSH key is registered on the target server.';
+  }
+  if (s.includes('authentication failed') || s.includes('invalid username or password') || s.includes('401') || s.includes('403')) {
+    return 'Authentication rejected. Re-verify your token or App Password in Profiles.';
+  }
+  if (s.includes('repository not found') || s.includes('404')) {
+    return 'Repository not found on remote. Check repository permissions or enable Auto-create missing repo.';
+  }
+  if (s.includes('429') || s.includes('rate limit')) {
+    return 'Provider API rate limit reached. Wait a few minutes and retry.';
+  }
+  return null;
+}
+
+function isBenignEmptyFetch(stderr: string): boolean {
+  const s = stderr.toLowerCase();
+  return (
+    s.includes('empty repository') ||
+    s.includes("couldn't find remote ref") ||
+    s.includes('no matching refs')
+  );
+}
+
+async function detectLfsPointers(repoDir: string, sha: string): Promise<boolean> {
+  const res = await runGit(repoDir, ['show', `${sha}:.gitattributes`]);
+  if (res.exitCode !== 0) return false;
+  return res.stdout.includes('filter=lfs');
 }
 
 export interface RunSyncOptions {
@@ -469,8 +508,11 @@ export async function runSyncRule(
         ['fetch', '--no-tags', '--prune', fetchAuthRes.auth.remoteUrl, ...refspecs],
         fetchAuthRes.auth
       );
-      if (fetchA.exitCode !== 0 && !targetCreatedOnA) {
-        throw new Error(`Failed fetching from ${profileA.name}: ${fetchA.stderr.trim()}`);
+      if (fetchA.exitCode !== 0 && !targetCreatedOnA && !isBenignEmptyFetch(fetchA.stderr)) {
+        const hint = diagnoseGitError(fetchA.stderr);
+        throw new Error(
+          `Failed fetching from ${profileA.name}: ${fetchA.stderr.trim()}${hint ? ` — ${hint}` : ''}`
+        );
       }
     }
 
@@ -486,8 +528,11 @@ export async function runSyncRule(
         ['fetch', '--no-tags', '--prune', fetchAuthRes.auth.remoteUrl, ...refspecs],
         fetchAuthRes.auth
       );
-      if (fetchB.exitCode !== 0 && !targetCreatedOnB) {
-        throw new Error(`Failed fetching from ${profileB.name}: ${fetchB.stderr.trim()}`);
+      if (fetchB.exitCode !== 0 && !targetCreatedOnB && !isBenignEmptyFetch(fetchB.stderr)) {
+        const hint = diagnoseGitError(fetchB.stderr);
+        throw new Error(
+          `Failed fetching from ${profileB.name}: ${fetchB.stderr.trim()}${hint ? ` — ${hint}` : ''}`
+        );
       }
     }
 
@@ -499,6 +544,31 @@ export async function runSyncRule(
     log(
       `Fetched ${branchesA.size} branch(es) from ${profileA.name}, ${branchesB.size} branch(es) from ${profileB.name}`
     );
+
+    // Handle empty source repo cleanly (unborn HEAD / 0 commits)
+    if (
+      (rule.direction === 'a_to_b' && branchesA.size === 0) ||
+      (rule.direction === 'b_to_a' && branchesB.size === 0) ||
+      (rule.direction === 'bidirectional' && branchesA.size === 0 && branchesB.size === 0)
+    ) {
+      run.status = 'success';
+      run.summary = `${dryRun ? 'Dry run: ' : ''}Source repository is empty (0 branches)`;
+      run.finishedAt = new Date().toISOString();
+      log(run.summary);
+      return run;
+    }
+
+    // Warn if Git LFS pointers are detected in .gitattributes
+    const sampleSha =
+      branchesA.get(repoA?.defaultBranch ?? 'main') ??
+      branchesA.values().next().value ??
+      branchesB.get(repoB?.defaultBranch ?? 'main') ??
+      branchesB.values().next().value;
+    if (sampleSha && (await detectLfsPointers(repoDir, sampleSha))) {
+      log(
+        'WARNING: .gitattributes uses Git LFS (filter=lfs). Standard git sync transfers pointer files only; LFS binary objects are not mirrored.'
+      );
+    }
 
     const targetBranches = selectTargetBranches(
       rule,
@@ -680,6 +750,47 @@ export async function runSyncRule(
       }
     }
 
+    // Plan one-way deleted branch pruning (only when branchScope === 'all', never deleting target default branch)
+    if (rule.pruneDeletedBranches && rule.branchScope === 'all' && rule.direction !== 'bidirectional') {
+      if (rule.direction === 'a_to_b') {
+        const protectedDefault = repoB?.defaultBranch || repoA?.defaultBranch || 'main';
+        for (const [branch, oldSha] of branchesB.entries()) {
+          if (!branchesA.has(branch)) {
+            if (branch === protectedDefault) {
+              log(`Skipping prune of default branch "${branch}" on ${profileB.name}`);
+              continue;
+            }
+            pushesToB.push({
+              refspec: `:refs/heads/${branch}`,
+              refDisplay: `refs/heads/${branch}`,
+              action: 'deleted',
+              oldSha,
+              newSha: '0000000',
+              detail: `Pruned stale branch deleted on ${profileA.name}`,
+            });
+          }
+        }
+      } else if (rule.direction === 'b_to_a') {
+        const protectedDefault = repoA?.defaultBranch || repoB?.defaultBranch || 'main';
+        for (const [branch, oldSha] of branchesA.entries()) {
+          if (!branchesB.has(branch)) {
+            if (branch === protectedDefault) {
+              log(`Skipping prune of default branch "${branch}" on ${profileA.name}`);
+              continue;
+            }
+            pushesToA.push({
+              refspec: `:refs/heads/${branch}`,
+              refDisplay: `refs/heads/${branch}`,
+              action: 'deleted',
+              oldSha,
+              newSha: '0000000',
+              detail: `Pruned stale branch deleted on ${profileB.name}`,
+            });
+          }
+        }
+      }
+    }
+
     // Plan tag syncs
     if (rule.syncTags) {
       if (writingAtoB) {
@@ -693,15 +804,26 @@ export async function runSyncRule(
               newSha: shaA,
             });
           } else if (shaB !== shaA) {
-            run.changes.push({
-              ref: `refs/tags/${tag}`,
-              action: 'conflict',
-              fromProfileId: profileA.id,
-              toProfileId: profileB.id,
-              oldSha: shaB,
-              newSha: shaA,
-              detail: 'Tag points to different commits on each server',
-            });
+            if (rule.direction === 'a_to_b' && rule.forcePush) {
+              pushesToB.push({
+                refspec: `+refs/tags_a/${tag}:refs/tags/${tag}`,
+                refDisplay: `refs/tags/${tag}`,
+                action: 'pushed',
+                oldSha: shaB,
+                newSha: shaA,
+                detail: 'Force-updated moved tag',
+              });
+            } else {
+              run.changes.push({
+                ref: `refs/tags/${tag}`,
+                action: 'conflict',
+                fromProfileId: profileA.id,
+                toProfileId: profileB.id,
+                oldSha: shaB,
+                newSha: shaA,
+                detail: 'Tag points to different commits on each server',
+              });
+            }
           }
         }
       }
@@ -714,6 +836,15 @@ export async function runSyncRule(
               refDisplay: `refs/tags/${tag}`,
               action: 'created',
               newSha: shaB,
+            });
+          } else if (shaA !== shaB && rule.direction === 'b_to_a' && rule.forcePush) {
+            pushesToA.push({
+              refspec: `+refs/tags_b/${tag}:refs/tags/${tag}`,
+              refDisplay: `refs/tags/${tag}`,
+              action: 'pushed',
+              oldSha: shaA,
+              newSha: shaB,
+              detail: 'Force-updated moved tag',
             });
           }
         }
@@ -768,7 +899,9 @@ export async function runSyncRule(
       );
 
       if (pushRes.exitCode !== 0) {
-        log(`Push to ${targetProfile.name} failed: ${pushRes.stderr.trim()}`);
+        const hint = diagnoseGitError(pushRes.stderr);
+        const detail = hint ? `${pushRes.stderr.trim()} — ${hint}` : pushRes.stderr.trim();
+        log(`Push to ${targetProfile.name} failed: ${detail}`);
         for (const p of pushes) {
           run.changes.push({
             ref: p.refDisplay,
@@ -777,7 +910,7 @@ export async function runSyncRule(
             toProfileId: targetProfile.id,
             oldSha: p.oldSha,
             newSha: p.newSha,
-            detail: pushRes.stderr.trim(),
+            detail,
           });
         }
       } else {
@@ -802,11 +935,50 @@ export async function runSyncRule(
     credsB = await executePushes(profileB, credsB, providerB, repoB, profileA, pushesToB);
     credsA = await executePushes(profileA, credsA, providerA, repoA, profileB, pushesToA);
 
+    // Optional one-way default branch alignment
+    if (!dryRun && rule.syncDefaultBranch && rule.direction !== 'bidirectional') {
+      if (
+        rule.direction === 'a_to_b' &&
+        repoA?.defaultBranch &&
+        repoB &&
+        repoB.defaultBranch !== repoA.defaultBranch &&
+        branchesA.has(repoA.defaultBranch) &&
+        providerB.setDefaultBranch
+      ) {
+        try {
+          log(`Updating default branch on ${profileB.name} to "${repoA.defaultBranch}"…`);
+          const res = await providerB.setDefaultBranch(profileB, credsB, repoB, repoA.defaultBranch);
+          credsB = persistCreds(profileB.id, credsB, res.updatedCredentials);
+        } catch (err) {
+          log(`Warning: could not update default branch on ${profileB.name}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      } else if (
+        rule.direction === 'b_to_a' &&
+        repoB?.defaultBranch &&
+        repoA &&
+        repoA.defaultBranch !== repoB.defaultBranch &&
+        branchesB.has(repoB.defaultBranch) &&
+        providerA.setDefaultBranch
+      ) {
+        try {
+          log(`Updating default branch on ${profileA.name} to "${repoB.defaultBranch}"…`);
+          const res = await providerA.setDefaultBranch(profileA, credsA, repoA, repoB.defaultBranch);
+          credsA = persistCreds(profileA.id, credsA, res.updatedCredentials);
+        } catch (err) {
+          log(`Warning: could not update default branch on ${profileA.name}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+
     // Determine final run status
     const hasError = run.changes.some((c) => c.action === 'error');
     const hasConflict = run.changes.some((c) => c.action === 'conflict');
     const pushedCount = run.changes.filter(
-      (c) => c.action === 'created' || c.action === 'fast_forwarded' || c.action === 'pushed'
+      (c) =>
+        c.action === 'created' ||
+        c.action === 'fast_forwarded' ||
+        c.action === 'pushed' ||
+        c.action === 'deleted'
     ).length;
     const conflictCount = run.changes.filter((c) => c.action === 'conflict').length;
     const errorCount = run.changes.filter((c) => c.action === 'error').length;
@@ -857,6 +1029,13 @@ export async function runSyncRule(
       timestamp: run.finishedAt ?? new Date().toISOString(),
       run: { ...run },
     });
+    if (!dryRun && deps.onRunFinished) {
+      try {
+        await deps.onRunFinished({ ...run });
+      } catch {
+        // Notification errors must never break sync completion
+      }
+    }
   }
 
   return run;

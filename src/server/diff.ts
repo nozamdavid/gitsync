@@ -160,16 +160,19 @@ export function buildComparison(input: BuildComparisonInput): CompareResponse {
     }
 
     const { branchDiffs, allRefsKnown } = computeBranchDiffs(profiles, presence);
+    const hasMissing = profiles.length >= 2 && presentCount < profiles.length;
+    const divergedBranchCount = branchDiffs.filter((b) => b.status !== 'synced').length;
+    const hasDiverged = presentCount >= 2 && allRefsKnown && divergedBranchCount > 0;
 
     let diffStatus: RepoDiffStatus;
     if (profiles.length < 2) {
       diffStatus = 'single_profile';
-    } else if (presentCount < profiles.length) {
+    } else if (hasDiverged) {
+      diffStatus = 'diverged';
+    } else if (hasMissing) {
       diffStatus = 'missing_some';
     } else if (!allRefsKnown) {
       diffStatus = 'unknown_refs';
-    } else if (branchDiffs.some((b) => b.status !== 'synced')) {
-      diffStatus = 'diverged';
     } else {
       diffStatus = 'synced';
     }
@@ -181,6 +184,9 @@ export function buildComparison(input: BuildComparisonInput): CompareResponse {
       presence,
       presentCount,
       missingProfileIds,
+      hasMissing,
+      hasDiverged,
+      divergedBranchCount,
       diffStatus,
       branchDiffs,
       hasPrivacyWarning: anyPrivate && hasPublicOnlyProfile,
@@ -204,8 +210,8 @@ export function buildComparison(input: BuildComparisonInput): CompareResponse {
 
   const summary = {
     total: rows.length,
-    missingSome: rows.filter((r) => r.diffStatus === 'missing_some').length,
-    diverged: rows.filter((r) => r.diffStatus === 'diverged').length,
+    missingSome: rows.filter((r) => r.hasMissing).length,
+    diverged: rows.filter((r) => r.hasDiverged).length,
     synced: rows.filter((r) => r.diffStatus === 'synced').length,
     enabledRules: rules.filter((r) => r.enabled).length,
   };

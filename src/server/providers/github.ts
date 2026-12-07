@@ -338,6 +338,30 @@ export const githubProvider: GitProvider = {
     return { repo: toRemoteRepo(repo, profile) };
   },
 
+  async setDefaultBranch(profile, credentials, repo, branch) {
+    if (!credentials.token) {
+      throw new Error('GitHub token is required to update default branch');
+    }
+    const apiBase = (profile.baseUrl || DEFAULT_API_BASE).replace(/\/$/, '');
+    const [owner, repoName] = repo.fullName.split('/');
+    const response = await apiRequest(
+      apiBase,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName || repo.name)}`,
+      {
+        method: 'PATCH',
+        token: credentials.token,
+        body: { default_branch: branch },
+      }
+    );
+    if (!response.ok) {
+      const body = response.body as { message?: string } | null;
+      throw new Error(
+        `GitHub setDefaultBranch failed (${response.status}): ${body?.message ?? response.error ?? 'unknown error'}`
+      );
+    }
+    return {};
+  },
+
   async getGitTransportAuth(profile, credentials, repo) {
     const auth: GitTransportAuth = { remoteUrl: repo.cloneUrlHttps, secretsToRedact: [] };
     if (profile.transport === 'ssh') {
