@@ -15,6 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  AuthUser,
   DriftCheckResult,
   NotificationRecord,
   TelegramConfig,
@@ -24,11 +25,12 @@ import type {
 import { api } from '../lib/api';
 
 export interface SettingsViewProps {
+  user: AuthUser;
   onConfigChanged?: () => void;
   onRulesImported?: () => Promise<void>;
 }
 
-export function SettingsView({ onConfigChanged, onRulesImported }: SettingsViewProps) {
+export function SettingsView({ user, onConfigChanged, onRulesImported }: SettingsViewProps) {
   // Telegram state
   const [tg, setTg] = useState<TelegramConfig | null>(null);
   const [botToken, setBotToken] = useState('');
@@ -249,8 +251,8 @@ export function SettingsView({ onConfigChanged, onRulesImported }: SettingsViewP
 
   const webhookUrl =
     typeof window !== 'undefined'
-      ? `${window.location.origin}/api/webhooks/trigger`
-      : 'http://127.0.0.1:4170/api/webhooks/trigger';
+      ? `${window.location.origin}/api/webhooks/trigger/${encodeURIComponent(user.id)}`
+      : `http://127.0.0.1:4170/api/webhooks/trigger/${encodeURIComponent(user.id)}`;
 
   return (
     <div className="flex flex-col h-full min-h-0">

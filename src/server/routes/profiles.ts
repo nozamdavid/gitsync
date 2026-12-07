@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Hono } from 'hono';
 import type { CreateProfileInput, ProfileCredentials, UpdateProfileInput } from '../../shared/types.js';
+import { getRequestUser, type AppEnv } from '../auth/middleware.js';
 import type { Db } from '../db.js';
 import {
   detectGhCli,
@@ -19,17 +20,26 @@ import {
   registerTangledSshKey,
 } from '../providers/tangled.js';
 
-export function createProfilesRouter(db: Db): Hono {
-  const app = new Hono();
+export function createProfilesRouter(db: Db): Hono<AppEnv> {
+  const app = new Hono<AppEnv>();
 
   app.get('/profiles', (c) => {
-    return c.json({ profiles: db.listProfiles() });
+    const user = getRequestUser(c);
+    return c.json({ profiles: db.listProfiles(user.id) });
   });
 
   app.post('/profiles', async (c) => {
+    const user = getRequestUser(c);
     const body = (await c.req.json()) as CreateProfileInput & { skipVerify?: boolean };
     if (!body.name?.trim() || !body.provider) {
       return c.json({ error: 'Profile name and provider are required.' }, 400);
+    }
+
+    if (body.sshKeyPath?.trim() && !user.isAdmin) {
+      return c.json(
+        { error: 'Using local server SSH key paths is restricted to the server admin.' },
+        403
+      );
     }
 
     const readOnly = Boolean(body.readOnly || (!body.token && body.transport !== 'ssh'));
@@ -88,31 +98,45 @@ export function createProfilesRouter(db: Db): Hono {
             ? body.knotUrl?.trim() || 'https://knot1.tangled.sh'
             : body.knotUrl?.trim() || undefined,
         transport: body.transport ?? 'https',
-        sshKeyPath: body.sshKeyPath?.trim() || undefined,
+        sshKeyPath: user.isAdmin ? body.sshKeyPath?.trim() || undefined : undefined,
         readOnly,
       },
-      credentials
+      credentials,
+      user.id
     );
 
     const updated =
-      db.updateProfile(created.id, {
-        did: verifiedDid ?? null,
-        avatarUrl: verifiedAvatar ?? null,
-        lastVerifiedAt: verifiedAt ?? null,
-        lastError: lastError ?? null,
-      }) ?? created;
+      db.updateProfile(
+        created.id,
+        {
+          did: verifiedDid ?? null,
+          avatarUrl: verifiedAvatar ?? null,
+          lastVerifiedAt: verifiedAt ?? null,
+          lastError: lastError ?? null,
+        },
+        undefined,
+        user.id
+      ) ?? created;
 
     return c.json({ profile: updated }, 201);
   });
 
   app.patch('/profiles/:id', async (c) => {
+    const user = getRequestUser(c);
     const id = c.req.param('id');
-    const existing = db.getProfileWithCredentials(id);
+    const existing = db.getProfileWithCredentials(id, user.id);
     if (!existing) {
       return c.json({ error: 'Profile not found.' }, 404);
     }
 
     const body = (await c.req.json()) as UpdateProfileInput;
+    if (body.sshKeyPath !== undefined && body.sshKeyPath.trim() && !user.isAdmin) {
+      return c.json(
+        { error: 'Using local server SSH key paths is restricted to the server admin.' },
+        403
+      );
+    }
+
     const credsPatch: Partial<ProfileCredentials> | undefined =
       body.token !== undefined
         ? {
@@ -130,28 +154,35 @@ export function createProfilesRouter(db: Db): Hono {
         baseUrl: body.baseUrl !== undefined ? body.baseUrl.trim() || undefined : undefined,
         knotUrl: body.knotUrl !== undefined ? body.knotUrl.trim() || undefined : undefined,
         transport: body.transport,
-        sshKeyPath: body.sshKeyPath !== undefined ? body.sshKeyPath.trim() || undefined : undefined,
+        sshKeyPath:
+          body.sshKeyPath !== undefined
+            ? user.isAdmin
+              ? body.sshKeyPath.trim() || undefined
+              : undefined
+            : undefined,
         readOnly: body.readOnly,
       },
-      credsPatch
+      credsPatch,
+      user.id
     );
 
     return c.json({ profile: updated });
   });
 
   app.delete('/profiles/:id', (c) => {
+    const user = getRequestUser(c);
     const id = c.req.param('id');
-    const existing = db.getProfile(id);
-    if (!existing) {
+    const deleted = db.deleteProfile(id, user.id);
+    if (!deleted) {
       return c.json({ error: 'Profile not found.' }, 404);
     }
-    db.deleteProfile(id);
     return c.json({ deleted: true });
   });
 
   app.post('/profiles/:id/verify', async (c) => {
+    const user = getRequestUser(c);
     const id = c.req.param('id');
-    const entry = db.getProfileWithCredentials(id);
+    const entry = db.getProfileWithCredentials(id, user.id);
     if (!entry) {
       return c.json({ error: 'Profile not found.' }, 404);
     }
@@ -160,9 +191,12 @@ export function createProfilesRouter(db: Db): Hono {
     try {
       const check = await provider.verifyAuth(entry.profile, entry.credentials);
       if (!check.valid) {
-        const updated = db.updateProfile(id, {
-          lastError: check.error || 'Verification failed',
-        });
+        const updated = db.updateProfile(
+          id,
+          { lastError: check.error || 'Verification failed' },
+          undefined,
+          user.id
+        );
         return c.json({ valid: false, error: check.error, profile: updated }, 400);
       }
 
@@ -181,13 +215,14 @@ export function createProfilesRouter(db: Db): Hono {
           lastVerifiedAt: new Date().toISOString(),
           lastError: null,
         },
-        Object.keys(credsPatch).length > 0 ? credsPatch : undefined
+        Object.keys(credsPatch).length > 0 ? credsPatch : undefined,
+        user.id
       );
 
       return c.json({ valid: true, profile: updated });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Verification failed';
-      const updated = db.updateProfile(id, { lastError: msg });
+      const updated = db.updateProfile(id, { lastError: msg }, undefined, user.id);
       return c.json({ valid: false, error: msg, profile: updated }, 400);
     }
   });
@@ -195,11 +230,19 @@ export function createProfilesRouter(db: Db): Hono {
   // --- GitHub Auth Helpers ---
 
   app.get('/auth/github/gh-cli', async (c) => {
+    const user = getRequestUser(c);
+    if (!user.isAdmin) {
+      return c.json({ error: 'Host gh CLI access is restricted to the server admin.' }, 403);
+    }
     const status = await detectGhCli();
     return c.json(status);
   });
 
   app.post('/auth/github/gh-cli/import', async (c) => {
+    const user = getRequestUser(c);
+    if (!user.isAdmin) {
+      return c.json({ error: 'Host gh CLI import is restricted to the server admin.' }, 403);
+    }
     const body = (await c.req.json().catch(() => ({}))) as {
       name?: string;
       transport?: 'https' | 'ssh';
@@ -216,14 +259,20 @@ export function createProfilesRouter(db: Db): Hono {
           sshKeyPath: body.sshKeyPath?.trim() || undefined,
           readOnly: false,
         },
-        { token }
+        { token },
+        user.id
       );
       const updated =
-        db.updateProfile(created.id, {
-          avatarUrl: avatarUrl ?? null,
-          lastVerifiedAt: new Date().toISOString(),
-          lastError: null,
-        }) ?? created;
+        db.updateProfile(
+          created.id,
+          {
+            avatarUrl: avatarUrl ?? null,
+            lastVerifiedAt: new Date().toISOString(),
+            lastError: null,
+          },
+          undefined,
+          user.id
+        ) ?? created;
       return c.json({ profile: updated }, 201);
     } catch (err) {
       return c.json(
@@ -273,11 +322,19 @@ export function createProfilesRouter(db: Db): Hono {
   // --- Tangled Helpers ---
 
   app.get('/auth/tangled/tg-cli', async (c) => {
+    const user = getRequestUser(c);
+    if (!user.isAdmin) {
+      return c.json({ error: 'Host tg CLI access is restricted to the server admin.' }, 403);
+    }
     const status = await detectTgCli();
     return c.json(status);
   });
 
   app.post('/auth/tangled/tg-cli/import', async (c) => {
+    const user = getRequestUser(c);
+    if (!user.isAdmin) {
+      return c.json({ error: 'Host tg CLI import is restricted to the server admin.' }, 403);
+    }
     const body = (await c.req.json().catch(() => ({}))) as {
       account?: string;
       name?: string;
@@ -303,15 +360,21 @@ export function createProfilesRouter(db: Db): Hono {
           accessJwt: session.accessJwt,
           did: session.did,
           pdsUrl: session.pdsUrl,
-        }
+        },
+        user.id
       );
       const updated =
-        db.updateProfile(created.id, {
-          did: session.did,
-          avatarUrl: session.avatarUrl ?? null,
-          lastVerifiedAt: new Date().toISOString(),
-          lastError: null,
-        }) ?? created;
+        db.updateProfile(
+          created.id,
+          {
+            did: session.did,
+            avatarUrl: session.avatarUrl ?? null,
+            lastVerifiedAt: new Date().toISOString(),
+            lastError: null,
+          },
+          undefined,
+          user.id
+        ) ?? created;
       return c.json({ profile: updated }, 201);
     } catch (err) {
       return c.json(
@@ -336,7 +399,8 @@ export function createProfilesRouter(db: Db): Hono {
   });
 
   app.get('/profiles/:id/tangled/ssh-keys', async (c) => {
-    const entry = db.getProfileWithCredentials(c.req.param('id'));
+    const user = getRequestUser(c);
+    const entry = db.getProfileWithCredentials(c.req.param('id'), user.id);
     if (!entry || entry.profile.provider !== 'tangled') {
       return c.json({ error: 'Tangled profile not found.' }, 404);
     }
@@ -352,7 +416,8 @@ export function createProfilesRouter(db: Db): Hono {
   });
 
   app.post('/profiles/:id/tangled/ssh-keys', async (c) => {
-    const entry = db.getProfileWithCredentials(c.req.param('id'));
+    const user = getRequestUser(c);
+    const entry = db.getProfileWithCredentials(c.req.param('id'), user.id);
     if (!entry || entry.profile.provider !== 'tangled') {
       return c.json({ error: 'Tangled profile not found.' }, 404);
     }
@@ -376,9 +441,13 @@ export function createProfilesRouter(db: Db): Hono {
     }
   });
 
-  // --- Local SSH Public Keys Helper (read-only metadata of ~/.ssh/*.pub, never private keys) ---
+  // --- Local SSH Public Keys Helper (admin only; read-only metadata of ~/.ssh/*.pub) ---
 
   app.get('/system/ssh-keys', (c) => {
+    const user = getRequestUser(c);
+    if (!user.isAdmin) {
+      return c.json({ error: 'Host SSH key listing is restricted to the server admin.' }, 403);
+    }
     const sshDir = path.join(os.homedir(), '.ssh');
     if (!existsSync(sshDir)) {
       return c.json({ keys: [] });

@@ -17,7 +17,7 @@ import type {
   SyncTrigger,
 } from '../shared/types.js';
 import { getDataDir } from './crypto.js';
-import type { GitSyncDb } from './db.js';
+import { DEFAULT_USER_ID, type GitSyncDb } from './db.js';
 import { getProvider } from './providers/index.js';
 import type { GitProvider, GitTransportAuth } from './providers/types.js';
 
@@ -176,9 +176,10 @@ export async function runGit(
   }
 }
 
-async function ensureBareMirrorDir(dataDir: string, key: string): Promise<string> {
+async function ensureBareMirrorDir(dataDir: string, userId: string, key: string): Promise<string> {
+  const safeUser = userId.replace(/[^a-zA-Z0-9._-]/g, '_');
   const safeKey = key.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const repoDir = path.join(dataDir, 'repos', `${safeKey}.git`);
+  const repoDir = path.join(dataDir, 'repos', safeUser, `${safeKey}.git`);
   if (!existsSync(path.join(repoDir, 'HEAD'))) {
     mkdirSync(repoDir, { recursive: true });
     const res = await runGit(repoDir, ['init', '--bare']);
@@ -282,6 +283,7 @@ export async function runSyncRule(
   if (!rule) {
     throw new Error(`Sync rule not found: ${ruleId}`);
   }
+  const userId = db.getSyncRuleUserId(ruleId) ?? DEFAULT_USER_ID;
 
   if (activeRuleLocks.has(ruleId)) {
     throw new Error(`Sync already running for ${rule.repoSlug}`);
@@ -305,10 +307,10 @@ export async function runSyncRule(
     startedAt: new Date().toISOString(),
   };
 
-  db.insertSyncRun(run);
+  db.insertSyncRun(run, userId);
 
   const emit = (event: SyncEvent) => {
-    syncEventBus.emit('sync', event);
+    syncEventBus.emit('sync', { ...event, userId });
   };
 
   const log = (message: string, updateSummary = false) => {
@@ -338,8 +340,8 @@ export async function runSyncRule(
   });
 
   try {
-    const entryA = db.getProfileWithCredentials(rule.profileAId);
-    const entryB = db.getProfileWithCredentials(rule.profileBId);
+    const entryA = db.getProfileWithCredentials(rule.profileAId, userId);
+    const entryB = db.getProfileWithCredentials(rule.profileBId, userId);
     if (!entryA || !entryB) {
       throw new Error('One or both profiles referenced by this sync rule no longer exist.');
     }
@@ -504,6 +506,7 @@ export async function runSyncRule(
 
     const repoDir = await ensureBareMirrorDir(
       dataDir,
+      userId,
       `${rule.profileAId}__${rule.profileBId}__${rule.repoSlug}`
     );
 

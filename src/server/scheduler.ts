@@ -1,5 +1,5 @@
 import type { UpcomingRun } from '../shared/types.js';
-import type { GitSyncDb } from './db.js';
+import { DEFAULT_USER_ID, type GitSyncDb } from './db.js';
 import {
   getTelegramConfig,
   notifySyncRun,
@@ -7,10 +7,17 @@ import {
 } from './notifications/telegram.js';
 import { isRuleRunning, runSyncRule } from './sync-engine.js';
 
-export function listUpcomingRuns(db: GitSyncDb, nowMs = Date.now()): UpcomingRun[] {
+export function listUpcomingRuns(
+  db: GitSyncDb,
+  userIdOrNowMs: string | number = DEFAULT_USER_ID,
+  maybeNowMs?: number
+): UpcomingRun[] {
+  const userId = typeof userIdOrNowMs === 'string' ? userIdOrNowMs : DEFAULT_USER_ID;
+  const nowMs =
+    typeof userIdOrNowMs === 'number' ? userIdOrNowMs : (maybeNowMs ?? Date.now());
   const upcoming: UpcomingRun[] = [];
 
-  for (const rule of db.listSyncRules()) {
+  for (const rule of db.listSyncRules(userId)) {
     if (!rule.enabled || rule.intervalMinutes <= 0) continue;
     const dueMs = rule.intervalMinutes * 60_000;
     const lastMs = rule.lastRunAt ? Date.parse(rule.lastRunAt) : 0;
@@ -31,7 +38,7 @@ export function listUpcomingRuns(db: GitSyncDb, nowMs = Date.now()): UpcomingRun
     });
   }
 
-  const tg = getTelegramConfig(db);
+  const tg = getTelegramConfig(db, userId);
   if (
     tg.enabled &&
     tg.hasBotToken &&
@@ -60,7 +67,7 @@ export function listUpcomingRuns(db: GitSyncDb, nowMs = Date.now()): UpcomingRun
 export class SyncScheduler {
   private timer: NodeJS.Timeout | null = null;
   private tickRunning = false;
-  private driftCheckRunning = false;
+  private driftCheckRunning = new Set<string>();
   private readonly db: GitSyncDb;
   private readonly tickMs: number;
 
@@ -95,53 +102,58 @@ export class SyncScheduler {
 
   private async runTickBody(): Promise<void> {
     const now = Date.now();
-    const rules = this.db.listSyncRules();
+    const users = this.db.listUsers();
+    const userIds = users.length > 0 ? users.map((u) => u.id) : [DEFAULT_USER_ID];
 
-    // 1. Scheduled repository syncs
-    for (const rule of rules) {
-      if (!rule.enabled || rule.intervalMinutes <= 0) continue;
-      if (isRuleRunning(rule.id)) continue;
+    for (const userId of userIds) {
+      const rules = this.db.listSyncRules(userId);
 
-      const lastMs = rule.lastRunAt ? Date.parse(rule.lastRunAt) : 0;
-      const dueMs = rule.intervalMinutes * 60_000;
-      if (!lastMs || now - lastMs >= dueMs) {
-        try {
-          await runSyncRule(
-            {
-              db: this.db,
-              onRunFinished: async (run) => {
-                await notifySyncRun(this.db, run);
+      // 1. Scheduled repository syncs for this user
+      for (const rule of rules) {
+        if (!rule.enabled || rule.intervalMinutes <= 0) continue;
+        if (isRuleRunning(rule.id)) continue;
+
+        const lastMs = rule.lastRunAt ? Date.parse(rule.lastRunAt) : 0;
+        const dueMs = rule.intervalMinutes * 60_000;
+        if (!lastMs || now - lastMs >= dueMs) {
+          try {
+            await runSyncRule(
+              {
+                db: this.db,
+                onRunFinished: async (run) => {
+                  await notifySyncRun(this.db, run, undefined, userId);
+                },
               },
-            },
-            rule.id,
-            { dryRun: false, trigger: 'scheduler' }
-          );
-        } catch {
-          // Errors are already recorded on the SyncRun & SyncRule
+              rule.id,
+              { dryRun: false, trigger: 'scheduler' }
+            );
+          } catch {
+            // Errors are already recorded on the SyncRun & SyncRule
+          }
         }
       }
-    }
 
-    // 2. Periodic drift monitoring & Telegram alerts
-    const tg = getTelegramConfig(this.db);
-    if (
-      tg.enabled &&
-      tg.hasBotToken &&
-      tg.chatId &&
-      tg.notifyOnDrift &&
-      tg.driftCheckIntervalMinutes > 0 &&
-      !this.driftCheckRunning
-    ) {
-      const lastCheckMs = tg.lastDriftCheckAt ? Date.parse(tg.lastDriftCheckAt) : 0;
-      const dueMs = tg.driftCheckIntervalMinutes * 60_000;
-      if (!lastCheckMs || now - lastCheckMs >= dueMs) {
-        this.driftCheckRunning = true;
-        try {
-          await runDriftCheck(this.db, { refresh: true });
-        } catch {
-          // Errors are recorded in notification log / telegram lastError
-        } finally {
-          this.driftCheckRunning = false;
+      // 2. Periodic drift monitoring & Telegram alerts for this user
+      const tg = getTelegramConfig(this.db, userId);
+      if (
+        tg.enabled &&
+        tg.hasBotToken &&
+        tg.chatId &&
+        tg.notifyOnDrift &&
+        tg.driftCheckIntervalMinutes > 0 &&
+        !this.driftCheckRunning.has(userId)
+      ) {
+        const lastCheckMs = tg.lastDriftCheckAt ? Date.parse(tg.lastDriftCheckAt) : 0;
+        const dueMs = tg.driftCheckIntervalMinutes * 60_000;
+        if (!lastCheckMs || now - lastCheckMs >= dueMs) {
+          this.driftCheckRunning.add(userId);
+          try {
+            await runDriftCheck(this.db, { userId, refresh: true });
+          } catch {
+            // Errors are recorded in notification log / telegram lastError
+          } finally {
+            this.driftCheckRunning.delete(userId);
+          }
         }
       }
     }

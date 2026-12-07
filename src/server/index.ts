@@ -4,30 +4,52 @@ import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
+import { createAtprotoOAuthManager, type AtprotoOAuthManager } from './auth/atproto-oauth.js';
+import { requireAuth, type AppEnv } from './auth/middleware.js';
 import { createDb, type Db } from './db.js';
+import { setAtprotoOAuthBridge } from './providers/tangled.js';
+import { createAuthRouter } from './routes/auth.js';
 import { createCompareRouter } from './routes/compare.js';
 import { createNotificationsRouter } from './routes/notifications.js';
 import { createProfilesRouter } from './routes/profiles.js';
 import { createRulesRouter } from './routes/rules.js';
 import { createSyncRouter } from './routes/sync.js';
-import { createWebhooksRouter } from './routes/webhooks.js';
+import { createPublicWebhooksRouter, createWebhooksRouter } from './routes/webhooks.js';
 import { SyncScheduler } from './scheduler.js';
 
-export function createApp(db: Db): Hono {
+export interface CreateAppOptions {
+  oauth?: AtprotoOAuthManager;
+  port?: number;
+}
+
+export function createApp(db: Db, options?: CreateAppOptions): Hono {
   const app = new Hono();
+  const oauth = options?.oauth ?? createAtprotoOAuthManager(db, { port: options?.port });
+  setAtprotoOAuthBridge(oauth);
 
   app.use('/api/*', cors());
 
+  // Public health check
   app.get('/api/health', (c) => {
     return c.json({ ok: true, timestamp: new Date().toISOString() });
   });
 
-  app.route('/api', createProfilesRouter(db));
-  app.route('/api', createCompareRouter(db));
-  app.route('/api', createRulesRouter(db));
-  app.route('/api', createSyncRouter(db));
-  app.route('/api', createNotificationsRouter(db));
-  app.route('/api', createWebhooksRouter(db));
+  // Public auth routes & ATProto OAuth client metadata
+  app.route('/', createAuthRouter(db, oauth));
+
+  // Public incoming webhook trigger routes (authenticated via HMAC secret, not user session)
+  app.route('/api', createPublicWebhooksRouter(db));
+
+  // All remaining /api/* endpoints require an authenticated user session
+  const authedApi = new Hono<AppEnv>();
+  authedApi.use('*', requireAuth(db));
+  authedApi.route('/', createProfilesRouter(db));
+  authedApi.route('/', createCompareRouter(db));
+  authedApi.route('/', createRulesRouter(db));
+  authedApi.route('/', createSyncRouter(db));
+  authedApi.route('/', createNotificationsRouter(db));
+  authedApi.route('/', createWebhooksRouter(db));
+  app.route('/api', authedApi);
 
   // Serve project assets (icon.svg)
   app.use('/assets/*', serveStatic({ root: './' }));
@@ -58,12 +80,13 @@ if (isMain) {
   if (interrupted > 0) {
     console.log(`Marked ${interrupted} interrupted sync run(s) from previous session as error.`);
   }
-  const app = createApp(db);
-  const scheduler = new SyncScheduler(db);
-  scheduler.start();
+  db.pruneExpiredSessions();
 
   const port = Number(process.env.PORT ?? 4170);
   const hostname = process.env.HOST ?? '127.0.0.1';
+  const app = createApp(db, { port });
+  const scheduler = new SyncScheduler(db);
+  scheduler.start();
 
   serve({ fetch: app.fetch, port, hostname }, (info) => {
     console.log(`GitSync server listening on http://${hostname}:${info.port}`);

@@ -12,7 +12,7 @@ import type {
   TelegramConfigInput,
   TelegramDetectedChat,
 } from '../../shared/types.js';
-import type { Db } from '../db.js';
+import { DEFAULT_USER_ID, type Db } from '../db.js';
 import { buildComparison, computeBranchDiffs } from '../diff.js';
 import { getProvider, type GitProvider } from '../providers/index.js';
 
@@ -47,8 +47,8 @@ const DEFAULT_STORED: StoredTelegramConfig = {
   cooldownMinutes: 60,
 };
 
-function readStoredConfig(db: Db): StoredTelegramConfig {
-  const raw = db.getSetting<Partial<StoredTelegramConfig>>(TELEGRAM_SETTINGS_KEY);
+function readStoredConfig(db: Db, userId = DEFAULT_USER_ID): StoredTelegramConfig {
+  const raw = db.getSetting<Partial<StoredTelegramConfig>>(TELEGRAM_SETTINGS_KEY, userId);
   return { ...DEFAULT_STORED, ...(raw ?? {}) };
 }
 
@@ -71,16 +71,20 @@ function toPublicConfig(stored: StoredTelegramConfig): TelegramConfig {
   };
 }
 
-export function getTelegramConfig(db: Db): TelegramConfig {
-  return toPublicConfig(readStoredConfig(db));
+export function getTelegramConfig(db: Db, userId = DEFAULT_USER_ID): TelegramConfig {
+  return toPublicConfig(readStoredConfig(db, userId));
 }
 
-export function getStoredTelegramToken(db: Db): string | undefined {
-  return readStoredConfig(db).botToken;
+export function getStoredTelegramToken(db: Db, userId = DEFAULT_USER_ID): string | undefined {
+  return readStoredConfig(db, userId).botToken;
 }
 
-export function updateTelegramConfig(db: Db, input: TelegramConfigInput): TelegramConfig {
-  const current = readStoredConfig(db);
+export function updateTelegramConfig(
+  db: Db,
+  input: TelegramConfigInput,
+  userId = DEFAULT_USER_ID
+): TelegramConfig {
+  const current = readStoredConfig(db, userId);
   const next: StoredTelegramConfig = {
     ...current,
     ...(input.enabled !== undefined ? { enabled: Boolean(input.enabled) } : {}),
@@ -110,7 +114,7 @@ export function updateTelegramConfig(db: Db, input: TelegramConfigInput): Telegr
       : {}),
     lastError: undefined,
   };
-  db.setSetting(TELEGRAM_SETTINGS_KEY, next, true);
+  db.setSetting(TELEGRAM_SETTINGS_KEY, next, true, userId);
   return toPublicConfig(next);
 }
 
@@ -230,7 +234,8 @@ async function deliverNotification(
     htmlText: string;
     plainSummary: string;
     fetchFn?: typeof fetch;
-  }
+  },
+  userId = DEFAULT_USER_ID
 ): Promise<NotificationRecord> {
   const createdAt = new Date().toISOString();
   if (!stored.botToken || !stored.chatId) {
@@ -245,7 +250,7 @@ async function deliverNotification(
       error: 'Telegram bot token or chat ID is not configured.',
       createdAt,
     };
-    return db.insertNotification(rec);
+    return db.insertNotification(rec, userId);
   }
 
   try {
@@ -256,41 +261,49 @@ async function deliverNotification(
     db.setSetting(
       TELEGRAM_SETTINGS_KEY,
       { ...stored, lastNotificationAt: createdAt, lastError: undefined },
-      true
+      true,
+      userId
     );
-    return db.insertNotification({
-      id: randomUUID(),
-      channel: 'telegram',
-      kind: params.kind,
-      repoSlug: params.repoSlug,
-      fingerprint: params.fingerprint,
-      message: params.plainSummary,
-      status: 'sent',
-      createdAt,
-    });
+    return db.insertNotification(
+      {
+        id: randomUUID(),
+        channel: 'telegram',
+        kind: params.kind,
+        repoSlug: params.repoSlug,
+        fingerprint: params.fingerprint,
+        message: params.plainSummary,
+        status: 'sent',
+        createdAt,
+      },
+      userId
+    );
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
-    db.setSetting(TELEGRAM_SETTINGS_KEY, { ...stored, lastError: error }, true);
-    return db.insertNotification({
-      id: randomUUID(),
-      channel: 'telegram',
-      kind: params.kind,
-      repoSlug: params.repoSlug,
-      fingerprint: params.fingerprint,
-      message: params.plainSummary,
-      status: 'failed',
-      error,
-      createdAt,
-    });
+    db.setSetting(TELEGRAM_SETTINGS_KEY, { ...stored, lastError: error }, true, userId);
+    return db.insertNotification(
+      {
+        id: randomUUID(),
+        channel: 'telegram',
+        kind: params.kind,
+        repoSlug: params.repoSlug,
+        fingerprint: params.fingerprint,
+        message: params.plainSummary,
+        status: 'failed',
+        error,
+        createdAt,
+      },
+      userId
+    );
   }
 }
 
 export async function sendTestTelegramAlert(
   db: Db,
   overrides?: { botToken?: string; chatId?: string; messageThreadId?: string },
-  fetchFn?: typeof fetch
+  fetchFn?: typeof fetch,
+  userId = DEFAULT_USER_ID
 ): Promise<NotificationRecord> {
-  const stored = readStoredConfig(db);
+  const stored = readStoredConfig(db, userId);
   const effective: StoredTelegramConfig = {
     ...stored,
     botToken: overrides?.botToken?.trim() || stored.botToken,
@@ -304,20 +317,26 @@ export async function sendTestTelegramAlert(
     `<i>${escapeTelegramHtml(new Date().toUTCString())}</i>`,
   ].join('\n');
 
-  return deliverNotification(db, effective, {
-    kind: 'test',
-    htmlText,
-    plainSummary: 'Test Telegram notification',
-    fetchFn,
-  });
+  return deliverNotification(
+    db,
+    effective,
+    {
+      kind: 'test',
+      htmlText,
+      plainSummary: 'Test Telegram notification',
+      fetchFn,
+    },
+    userId
+  );
 }
 
 export async function notifySyncRun(
   db: Db,
   run: SyncRun,
-  fetchFn?: typeof fetch
+  fetchFn?: typeof fetch,
+  userId = DEFAULT_USER_ID
 ): Promise<NotificationRecord | null> {
-  const stored = readStoredConfig(db);
+  const stored = readStoredConfig(db, userId);
   if (!stored.enabled || !stored.botToken || !stored.chatId) return null;
 
   const isConflict = run.status === 'conflict';
@@ -337,8 +356,8 @@ export async function notifySyncRun(
   if (!isConflict && !isError && !isSuccessWithWork) return null;
 
   const kind: NotificationKind = isConflict ? 'conflict' : isError ? 'error' : 'success';
-  const profileA = db.getProfile(run.profileAId);
-  const profileB = db.getProfile(run.profileBId);
+  const profileA = db.getProfile(run.profileAId, userId);
+  const profileB = db.getProfile(run.profileBId, userId);
   const arrow =
     run.direction === 'a_to_b' ? '→' : run.direction === 'b_to_a' ? '←' : '↔';
   const pairLabel = `${profileA?.name ?? 'A'} ${arrow} ${profileB?.name ?? 'B'}`;
@@ -364,13 +383,18 @@ export async function notifySyncRun(
     lines.push(`• <code>${escapeTelegramHtml(ch.ref)}</code>: ${escapeTelegramHtml(ch.action)}${escapeTelegramHtml(shaPart)}`);
   }
 
-  return deliverNotification(db, stored, {
-    kind,
-    repoSlug: run.repoSlug,
-    htmlText: lines.join('\n'),
-    plainSummary: `${kind.toUpperCase()}: ${run.repoSlug} — ${run.summary}`,
-    fetchFn,
-  });
+  return deliverNotification(
+    db,
+    stored,
+    {
+      kind,
+      repoSlug: run.repoSlug,
+      htmlText: lines.join('\n'),
+      plainSummary: `${kind.toUpperCase()}: ${run.repoSlug} — ${run.summary}`,
+      fetchFn,
+    },
+    userId
+  );
 }
 
 function evaluateRuleDrift(
@@ -455,14 +479,16 @@ function evaluateRuleDrift(
 export async function runDriftCheck(
   db: Db,
   options?: {
+    userId?: string;
     refresh?: boolean;
     fetchFn?: typeof fetch;
     resolveProvider?: (type: Profile['provider']) => GitProvider;
   }
 ): Promise<DriftCheckResult> {
+  const userId = options?.userId ?? DEFAULT_USER_ID;
   const checkedAt = new Date().toISOString();
-  const stored = readStoredConfig(db);
-  const profiles = db.listProfiles();
+  const stored = readStoredConfig(db, userId);
+  const profiles = db.listProfiles(userId);
   const resolveProvider = options?.resolveProvider ?? getProvider;
   const errors: string[] = [];
   const reposByProfile = new Map<string, RemoteRepo[]>();
@@ -474,13 +500,13 @@ export async function runDriftCheck(
         reposByProfile.set(profile.id, cached.repos);
         return;
       }
-      const entry = db.getProfileWithCredentials(profile.id);
+      const entry = db.getProfileWithCredentials(profile.id, userId);
       if (!entry) return;
       const provider = resolveProvider(profile.provider);
       try {
         const res = await provider.listRepos(entry.profile, entry.credentials, { includeRefs: true });
         if (res.updatedCredentials && Object.keys(res.updatedCredentials).length > 0) {
-          db.updateProfile(profile.id, { lastError: null }, res.updatedCredentials);
+          db.updateProfile(profile.id, { lastError: null }, res.updatedCredentials, userId);
         }
         db.saveRepoCache(profile.id, res.repos);
         reposByProfile.set(profile.id, res.repos);
@@ -492,7 +518,7 @@ export async function runDriftCheck(
     })
   );
 
-  const rules = db.listSyncRules().filter((r) => r.enabled);
+  const rules = db.listSyncRules(userId).filter((r) => r.enabled);
   const profilesById = new Map(profiles.map((p) => [p.id, p]));
   const drifted: DriftItem[] = [];
 
@@ -530,7 +556,7 @@ export async function runDriftCheck(
   const itemsToNotify: DriftItem[] = [];
 
   for (const item of drifted) {
-    const prev = db.getDriftState(item.repoSlug);
+    const prev = db.getDriftState(item.repoSlug, userId);
     const sameFingerprint = prev && !prev.resolvedAt && prev.fingerprint === item.fingerprint;
     const withinCooldown =
       sameFingerprint && cooldownMs > 0 && nowMs - Date.parse(prev.lastAlertedAt) < cooldownMs;
@@ -556,28 +582,33 @@ export async function runDriftCheck(
       bodyLines.push(`…and ${itemsToNotify.length - 12} more.`);
     }
 
-    const rec = await deliverNotification(db, stored, {
-      kind: 'drift',
-      repoSlug: itemsToNotify.length === 1 ? itemsToNotify[0].repoSlug : undefined,
-      fingerprint: itemsToNotify.map((i) => i.fingerprint).join(';'),
-      htmlText: [header, ...bodyLines].join('\n'),
-      plainSummary: `${itemsToNotify.length} repo(s) out of sync: ${itemsToNotify.map((i) => i.repoSlug).join(', ')}`,
-      fetchFn: options?.fetchFn,
-    });
+    const rec = await deliverNotification(
+      db,
+      stored,
+      {
+        kind: 'drift',
+        repoSlug: itemsToNotify.length === 1 ? itemsToNotify[0].repoSlug : undefined,
+        fingerprint: itemsToNotify.map((i) => i.fingerprint).join(';'),
+        htmlText: [header, ...bodyLines].join('\n'),
+        plainSummary: `${itemsToNotify.length} repo(s) out of sync: ${itemsToNotify.map((i) => i.repoSlug).join(', ')}`,
+        fetchFn: options?.fetchFn,
+      },
+      userId
+    );
 
     if (rec.status === 'sent') {
       notificationsSent += 1;
       for (const item of itemsToNotify) {
-        db.upsertDriftState(item.repoSlug, item.fingerprint, checkedAt);
+        db.upsertDriftState(item.repoSlug, item.fingerprint, checkedAt, userId);
       }
     }
   }
 
   // Detect previously drifted repos that are now back in sync
   const resolvedSlugs: string[] = [];
-  for (const active of db.listActiveDriftStates()) {
+  for (const active of db.listActiveDriftStates(userId)) {
     if (!currentDriftedSlugs.has(active.repoSlug.toLowerCase())) {
-      db.markDriftResolved(active.repoSlug, checkedAt);
+      db.markDriftResolved(active.repoSlug, checkedAt, userId);
       resolvedSlugs.push(active.repoSlug);
     }
   }
@@ -593,21 +624,27 @@ export async function runDriftCheck(
       `<b>GitSync · Back in Sync</b>`,
       ...resolvedSlugs.slice(0, 10).map((s) => `• <code>${escapeTelegramHtml(s)}</code> is now aligned.`),
     ].join('\n');
-    const rec = await deliverNotification(db, readStoredConfig(db), {
-      kind: 'resolved',
-      repoSlug: resolvedSlugs.length === 1 ? resolvedSlugs[0] : undefined,
-      htmlText,
-      plainSummary: `Resolved drift: ${resolvedSlugs.join(', ')}`,
-      fetchFn: options?.fetchFn,
-    });
+    const rec = await deliverNotification(
+      db,
+      readStoredConfig(db, userId),
+      {
+        kind: 'resolved',
+        repoSlug: resolvedSlugs.length === 1 ? resolvedSlugs[0] : undefined,
+        htmlText,
+        plainSummary: `Resolved drift: ${resolvedSlugs.join(', ')}`,
+        fetchFn: options?.fetchFn,
+      },
+      userId
+    );
     if (rec.status === 'sent') notificationsSent += 1;
   }
 
-  const refreshedStored = readStoredConfig(db);
+  const refreshedStored = readStoredConfig(db, userId);
   db.setSetting(
     TELEGRAM_SETTINGS_KEY,
     { ...refreshedStored, lastDriftCheckAt: checkedAt },
-    true
+    true,
+    userId
   );
 
   return {

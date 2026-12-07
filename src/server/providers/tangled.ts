@@ -37,6 +37,18 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+export interface AtprotoOAuthBridge {
+  fetchPds(did: string, path: string, init?: RequestInit): Promise<Response>;
+  hasSession(did: string): Promise<boolean>;
+}
+
+let oauthBridge: AtprotoOAuthBridge | null = null;
+
+/** Register the server's ATProto OAuth manager so Tangled profiles can use DPoP OAuth sessions. */
+export function setAtprotoOAuthBridge(bridge: AtprotoOAuthBridge | null): void {
+  oauthBridge = bridge;
+}
+
 function resolveTgBinary(): string {
   const home = os.homedir();
   const candidates = [
@@ -255,6 +267,7 @@ interface TangledSession {
   pdsUrl: string;
   did: string;
   handle?: string;
+  useOAuth?: boolean;
   updatedCredentials: Partial<ProfileCredentials>;
 }
 
@@ -816,7 +829,8 @@ async function putAtRecord(
   repoDid: string,
   collection: string,
   rkey: string | undefined,
-  record: Record<string, unknown>
+  record: Record<string, unknown>,
+  useOAuth = false
 ): Promise<{ uri: string; cid?: string }> {
   const body: Record<string, unknown> = {
     repo: repoDid,
@@ -824,6 +838,28 @@ async function putAtRecord(
     record,
   };
   if (rkey) body.rkey = rkey;
+
+  if (useOAuth) {
+    if (!oauthBridge) {
+      throw new Error('Tangled: ATProto OAuth bridge is not initialized on this server');
+    }
+    const res = await oauthBridge.fetchPds(repoDid, '/xrpc/com.atproto.repo.putRecord', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    const parsed = text ? (JSON.parse(text) as { uri?: string; cid?: string; message?: string; error?: string }) : {};
+    if (!res.ok) {
+      throw new Error(
+        `Tangled: write ${collection}/${rkey ?? '<auto>'} failed (${res.status}): ${parsed.message || parsed.error || text}`
+      );
+    }
+    return { uri: parsed.uri ?? '', cid: parsed.cid };
+  }
 
   return requestJson<{ uri: string; cid?: string }>(
     xrpcUrl(pdsUrl, 'com.atproto.repo.putRecord'),
@@ -923,8 +959,31 @@ async function getServiceAuthToken(
   pdsUrl: string,
   accessJwt: string,
   aud: string,
-  lxm: string
+  lxm: string,
+  oauthDid?: string
 ): Promise<string> {
+  if (oauthDid) {
+    if (!oauthBridge) {
+      throw new Error('Tangled: ATProto OAuth bridge is not initialized on this server');
+    }
+    const qs = new URLSearchParams({ aud, lxm }).toString();
+    const res = await oauthBridge.fetchPds(oauthDid, `/xrpc/com.atproto.server.getServiceAuth?${qs}`, {
+      headers: { accept: 'application/json' },
+    });
+    const text = await res.text();
+    const data = text ? (JSON.parse(text) as { token?: unknown; message?: string; error?: string }) : {};
+    if (!res.ok) {
+      throw new Error(
+        `Tangled: getServiceAuth for ${lxm} failed (${res.status}): ${data.message || data.error || text}`
+      );
+    }
+    const token = asString(data?.token);
+    if (!token) {
+      throw new Error(`Tangled: getServiceAuth for ${lxm} returned no token`);
+    }
+    return token;
+  }
+
   const data = await requestJson<{ token?: unknown }>(
     xrpcUrl(pdsUrl, 'com.atproto.server.getServiceAuth', { aud, lxm }),
     {
@@ -989,6 +1048,20 @@ async function ensureSession(
       pdsUrl: identity.pdsUrl,
       did: identity.did,
       handle: identity.handle || undefined,
+      updatedCredentials: identityPatch,
+    };
+  }
+
+  if (credentials.authSource === 'atproto-oauth') {
+    if (!oauthBridge) {
+      throw new Error('Tangled: ATProto OAuth session store is unavailable. Sign in again.');
+    }
+    return {
+      accessJwt: '',
+      pdsUrl: identity.pdsUrl,
+      did: identity.did,
+      handle: identity.handle || undefined,
+      useOAuth: true,
       updatedCredentials: identityPatch,
     };
   }
@@ -1392,6 +1465,10 @@ async function mintServiceAuthWithRetry(
   aud: string,
   lxm: string
 ): Promise<{ serviceJwt: string; session: TangledSession }> {
+  if (session.useOAuth) {
+    const serviceJwt = await getServiceAuthToken(session.pdsUrl, '', aud, lxm, session.did);
+    return { serviceJwt, session };
+  }
   try {
     const serviceJwt = await getServiceAuthToken(session.pdsUrl, session.accessJwt, aud, lxm);
     return { serviceJwt, session };
@@ -1475,7 +1552,8 @@ async function createRepo(
         $type: DECLARATION_COLLECTION,
         repo: repoDid,
         createdAt: new Date().toISOString(),
-      }
+      },
+      Boolean(session.useOAuth)
     );
   } catch (err) {
     throw new Error(
@@ -1581,10 +1659,11 @@ async function getGitTransportAuth(
     !credentials.token &&
     !credentials.accessJwt &&
     !credentials.refreshJwt &&
-    credentials.authSource !== 'tg-cli'
+    credentials.authSource !== 'tg-cli' &&
+    credentials.authSource !== 'atproto-oauth'
   ) {
     throw new Error(
-      'Tangled: pushing requires an ATProto app password or an existing session'
+      'Tangled: pushing requires an ATProto OAuth session, app password, or tg CLI session'
     );
   }
 
@@ -1642,6 +1721,41 @@ async function verifyAuth(
   }
 
   const identityPatch = identityCredentialPatch(credentials, identity);
+
+  // ATProto OAuth session verification: confirm saved OAuth session can be restored.
+  if (credentials.authSource === 'atproto-oauth' && !profile.readOnly) {
+    try {
+      const ok = oauthBridge ? await oauthBridge.hasSession(identity.did) : false;
+      if (!ok) {
+        return {
+          valid: false,
+          username: identity.handle || rawInput,
+          did: identity.did,
+          pdsUrl: identity.pdsUrl,
+          error: 'ATProto OAuth session expired or revoked. Sign out and sign in again with ATProto.',
+        };
+      }
+      const describe = await describeRepo(identity.pdsUrl, identity.did);
+      const avatarUrl = await lookupAvatarUrl(identity.pdsUrl, identity.did);
+      return {
+        valid: true,
+        username: asString(describe.handle) || identity.handle || rawInput,
+        did: identity.did,
+        avatarUrl,
+        pdsUrl: identity.pdsUrl,
+        updatedCredentials:
+          Object.keys(identityPatch).length > 0 ? identityPatch : undefined,
+      };
+    } catch (err) {
+      return {
+        valid: false,
+        username: identity.handle || rawInput,
+        did: identity.did,
+        pdsUrl: identity.pdsUrl,
+        error: errorMessage(err),
+      };
+    }
+  }
 
   // Dynamic tg CLI session verification: pull a fresh access token from local `tg`.
   if (credentials.authSource === 'tg-cli' && !profile.readOnly) {
@@ -1833,7 +1947,8 @@ export async function registerTangledSshKey(
       publicKey: trimmedKey,
       usages: ['auth', 'sign'],
       createdAt: new Date().toISOString(),
-    }
+    },
+    Boolean(session.useOAuth)
   );
 
   return { uri: result.uri };
@@ -1881,6 +1996,80 @@ async function setDefaultBranch(
       Object.keys(session.updatedCredentials).length > 0
         ? session.updatedCredentials
         : undefined,
+  };
+}
+
+/** Resolve handle, PDS URL, and avatar for an ATProto DID or handle (used by auth flows). */
+export async function resolveAtprotoAccount(
+  identifier: string,
+  pdsHint?: string
+): Promise<{
+  did: string;
+  handle: string;
+  pdsUrl: string;
+  avatarUrl?: string;
+}> {
+  const identity = await resolveIdentity(
+    {
+      username: identifier,
+      did: isDid(identifier) ? identifier : undefined,
+      baseUrl: pdsHint,
+      readOnly: true,
+    },
+    {}
+  );
+  const describe = await describeRepo(identity.pdsUrl, identity.did).catch(() => ({
+    handle: undefined,
+  }));
+  const avatarUrl = await lookupAvatarUrl(identity.pdsUrl, identity.did);
+  return {
+    did: identity.did,
+    handle: asString(describe.handle) || identity.handle || identity.did,
+    pdsUrl: identity.pdsUrl,
+    avatarUrl,
+  };
+}
+
+/** Verify an ATProto handle/DID + App Password directly against the user's PDS. */
+export async function loginAtprotoWithPassword(
+  identifier: string,
+  password: string,
+  pdsHint?: string
+): Promise<{
+  did: string;
+  handle: string;
+  pdsUrl: string;
+  avatarUrl?: string;
+  accessJwt: string;
+  refreshJwt?: string;
+}> {
+  const cleanedId = normalizeHandleInput(identifier);
+  if (!cleanedId || !password.trim()) {
+    throw new Error('ATProto handle (or DID) and App Password are required.');
+  }
+  const identity = await resolveIdentity(
+    {
+      username: cleanedId,
+      did: isDid(cleanedId) ? cleanedId : undefined,
+      baseUrl: pdsHint,
+      readOnly: false,
+    },
+    {}
+  );
+  const session = await createAtSession(
+    identity.pdsUrl,
+    isDid(cleanedId) ? identity.did : cleanedId,
+    password.trim()
+  );
+  const did = session.did || identity.did;
+  const avatarUrl = await lookupAvatarUrl(identity.pdsUrl, did);
+  return {
+    did,
+    handle: asString(session.handle) || identity.handle || cleanedId,
+    pdsUrl: identity.pdsUrl,
+    avatarUrl,
+    accessJwt: session.accessJwt,
+    refreshJwt: asString(session.refreshJwt),
   };
 }
 

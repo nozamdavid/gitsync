@@ -2,6 +2,25 @@ export type ProviderType = 'github' | 'tangled' | 'gitea' | 'gitlab';
 
 export type TransportMode = 'https' | 'ssh';
 
+export interface AuthUser {
+  id: string;
+  did: string;
+  handle: string;
+  displayName?: string;
+  avatarUrl?: string;
+  pdsUrl?: string;
+  isAdmin: boolean;
+  authMethod: 'atproto_oauth' | 'atproto_password';
+  createdAt: string;
+}
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  user: AuthUser | null;
+  oauthMode: 'native' | 'web';
+  oauthCallbackUrl: string;
+}
+
 export interface Profile {
   id: string;
   name: string;
@@ -38,8 +57,8 @@ export interface ProfileCredentials {
   refreshJwt?: string;
   pdsUrl?: string;
   did?: string;
-  /** Dynamic CLI session source (e.g. 'tg-cli' refreshes JWT via `tg auth token`) */
-  authSource?: 'tg-cli';
+  /** Dynamic session source ('tg-cli' via local `tg`, or 'atproto-oauth' via server OAuth store) */
+  authSource?: 'tg-cli' | 'atproto-oauth';
   /** Account handle or DID passed to `tg --account` when authSource === 'tg-cli' */
   tgAccount?: string;
 }
@@ -282,6 +301,7 @@ export interface UpcomingRun {
 
 export interface SyncEvent {
   type: 'run_started' | 'log' | 'run_finished';
+  userId?: string;
   runId: string;
   ruleId: string;
   repoSlug: string;

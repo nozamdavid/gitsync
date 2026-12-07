@@ -2,17 +2,20 @@ import {
   Activity,
   Bell,
   GitCompareArrows,
+  LogOut,
   Moon,
   Plus,
   Server,
   Sun,
 } from 'lucide-react';
-import type { Profile } from '../../shared/types';
+import type { AuthUser, Profile } from '../../shared/types';
 import { ProviderIcon } from './ProviderIcon';
 
 export type NavTab = 'compare' | 'profiles' | 'activity' | 'settings';
 
 export interface SidebarProps {
+  user: AuthUser;
+  onLogout: () => void;
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   profiles: Profile[];
@@ -26,6 +29,8 @@ export interface SidebarProps {
 }
 
 export function Sidebar({
+  user,
+  onLogout,
   activeTab,
   onSelectTab,
   profiles,
@@ -254,31 +259,78 @@ export function Sidebar({
         )}
       </div>
 
-      {/* Compact Status Footer (single primary CTA lives in CompareView header) */}
+      {/* Compact Status & User Account Footer */}
       <div
-        className="px-3.5 py-3 border-t text-[11.5px] space-y-1"
+        className="px-3.5 py-3 border-t text-[11.5px] space-y-2.5"
         style={{ borderColor: 'var(--border)', color: 'var(--fg-muted)' }}
       >
-        <div className="flex items-center justify-between">
-          <span>Active sync rules</span>
-          <span className="font-mono font-medium tabular-nums" style={{ color: 'var(--fg)' }}>
-            {enabledRulesCount}
-          </span>
-        </div>
-        <button
-          type="button"
-          onClick={() => onSelectTab('settings')}
-          className="w-full flex items-center justify-between text-left cursor-pointer hover:underline"
-          style={{ color: 'var(--fg-muted)' }}
-        >
-          <span>Telegram alerts</span>
-          <span
-            className="font-medium"
-            style={{ color: telegramEnabled ? 'var(--success)' : 'var(--fg-muted)' }}
+        <div className="space-y-1">
+          <div className="flex items-center justify-between">
+            <span>Active sync rules</span>
+            <span className="font-mono font-medium tabular-nums" style={{ color: 'var(--fg)' }}>
+              {enabledRulesCount}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onSelectTab('settings')}
+            className="w-full flex items-center justify-between text-left cursor-pointer hover:underline"
+            style={{ color: 'var(--fg-muted)' }}
           >
-            {telegramEnabled ? 'Active' : 'Off'}
-          </span>
-        </button>
+            <span>Telegram alerts</span>
+            <span
+              className="font-medium"
+              style={{ color: telegramEnabled ? 'var(--success)' : 'var(--fg-muted)' }}
+            >
+              {telegramEnabled ? 'Active' : 'Off'}
+            </span>
+          </button>
+        </div>
+
+        <div
+          className="pt-2.5 border-t flex items-center justify-between gap-2"
+          style={{ borderColor: 'var(--border)' }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {user.avatarUrl ? (
+              <img
+                src={user.avatarUrl}
+                alt=""
+                className="w-6 h-6 rounded-full object-cover shrink-0 border"
+                style={{ borderColor: 'var(--border)' }}
+              />
+            ) : (
+              <span
+                className="w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-semibold uppercase shrink-0"
+                style={{ background: 'var(--bg-muted)', color: 'var(--fg-secondary)' }}
+              >
+                {user.handle.slice(0, 1)}
+              </span>
+            )}
+            <div className="min-w-0">
+              <div
+                className="text-[12px] font-medium truncate leading-tight"
+                style={{ color: 'var(--fg)' }}
+                title={`${user.handle} (${user.did})`}
+              >
+                @{user.handle}
+              </div>
+              <div className="text-[10.5px] leading-tight" style={{ color: 'var(--fg-muted)' }}>
+                {user.isAdmin ? 'Admin' : 'ATProto'}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onLogout}
+            className="gs-btn gs-btn-ghost gs-btn-sm !h-7 !px-1.5 shrink-0"
+            title="Sign out"
+            aria-label="Sign out"
+          >
+            <LogOut size={13} />
+          </button>
+        </div>
       </div>
     </aside>
   );

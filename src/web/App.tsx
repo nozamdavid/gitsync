@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AuthStatusResponse,
   CompareResponse,
   Profile,
   ProviderType,
@@ -9,9 +10,10 @@ import type {
   SyncRun,
   UpcomingRun,
 } from '../shared/types';
-import { api, subscribeSyncEvents } from './lib/api';
+import { api, AuthRequiredError, subscribeSyncEvents } from './lib/api';
 import { ActivityView } from './components/ActivityView';
 import { CompareView } from './components/CompareView';
+import { LoginView } from './components/LoginView';
 import { ProfilesView } from './components/ProfilesView';
 import { RepoDetailDrawer } from './components/RepoDetailDrawer';
 import { SettingsView } from './components/SettingsView';
@@ -36,8 +38,25 @@ function readHashTab(): NavTab {
   return VALID_TABS.includes(hash) ? hash : 'compare';
 }
 
+function readAuthErrorParam(): string | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const err = params.get('auth_error');
+  if (err) {
+    params.delete('auth_error');
+    const qs = params.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+    window.history.replaceState(null, '', nextUrl);
+  }
+  return err;
+}
+
 export function App() {
   const [dark, setDark] = useState<boolean>(readInitialDark);
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [checkingAuth, setCheckingAuth] = useState<boolean>(true);
+  const [authError, setAuthError] = useState<string | null>(() => readAuthErrorParam());
+
   const [activeTab, setActiveTabState] = useState<NavTab>(readHashTab);
   const setActiveTab = useCallback((tab: NavTab) => {
     setActiveTabState(tab);
@@ -76,19 +95,73 @@ export function App() {
   const [liveLogsBySlug, setLiveLogsBySlug] = useState<Record<string, string[]>>({});
   const [telegramEnabled, setTelegramEnabled] = useState<boolean>(false);
 
+  const currentUser = authStatus?.authenticated ? authStatus.user : null;
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
     window.localStorage.setItem('gitsync-theme', dark ? 'dark' : 'light');
   }, [dark]);
 
+  const handleAuthExpired = useCallback(() => {
+    setAuthStatus((prev) => ({
+      authenticated: false,
+      user: null,
+      oauthMode: prev?.oauthMode ?? 'native',
+      oauthCallbackUrl: prev?.oauthCallbackUrl ?? 'http://127.0.0.1:4170/api/auth/atproto/callback',
+    }));
+  }, []);
+
+  // Check current session on startup
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await api.authMe();
+        if (!cancelled) setAuthStatus(res);
+      } catch {
+        if (!cancelled) {
+          setAuthStatus({
+            authenticated: false,
+            user: null,
+            oauthMode: 'native',
+            oauthCallbackUrl: 'http://127.0.0.1:4170/api/auth/atproto/callback',
+          });
+        }
+      } finally {
+        if (!cancelled) setCheckingAuth(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await api.logout();
+    } catch {
+      // ignore
+    }
+    knownProfileIdsRef.current = new Set();
+    selectedProfileIdsRef.current = [];
+    setProfiles([]);
+    setSelectedProfileIds([]);
+    setCompare(null);
+    setRuns([]);
+    setUpcomingRuns([]);
+    setSelectedSlug(null);
+    setTelegramEnabled(false);
+    handleAuthExpired();
+  }, [handleAuthExpired]);
+
   const loadTelegramStatus = useCallback(async () => {
     try {
       const res = await api.getTelegramConfig();
       setTelegramEnabled(res.config.enabled && res.config.hasBotToken && Boolean(res.config.chatId));
-    } catch {
-      // ignore
+    } catch (err) {
+      if (err instanceof AuthRequiredError) handleAuthExpired();
     }
-  }, []);
+  }, [handleAuthExpired]);
 
   const loadRuns = useCallback(async () => {
     setLoadingRuns(true);
@@ -99,12 +172,12 @@ export function App() {
       ]);
       setRuns(runsRes.runs);
       setUpcomingRuns(upcomingRes.upcoming);
-    } catch {
-      // keep existing runs on transient failure
+    } catch (err) {
+      if (err instanceof AuthRequiredError) handleAuthExpired();
     } finally {
       setLoadingRuns(false);
     }
-  }, []);
+  }, [handleAuthExpired]);
 
   const loadCompare = useCallback(
     async (opts?: { profileIds?: string[]; refresh?: boolean; includeRefs?: boolean }) => {
@@ -116,13 +189,17 @@ export function App() {
         const res = await api.compare(opts);
         setCompare(res);
       } catch (err) {
+        if (err instanceof AuthRequiredError) {
+          handleAuthExpired();
+          return;
+        }
         setCompareError(err instanceof Error ? err.message : 'Failed to load repository comparison.');
       } finally {
         setLoadingCompare(false);
         setRefreshingCompare(false);
       }
     },
-    []
+    [handleAuthExpired]
   );
 
   const loadProfilesAndCompare = useCallback(
@@ -150,21 +227,27 @@ export function App() {
           refresh,
         });
       } catch (err) {
+        if (err instanceof AuthRequiredError) {
+          handleAuthExpired();
+          return;
+        }
         setCompareError(err instanceof Error ? err.message : 'Failed to load profiles.');
         setLoadingCompare(false);
       }
     },
-    [loadCompare]
+    [handleAuthExpired, loadCompare]
   );
 
   useEffect(() => {
+    if (!currentUser) return;
     void loadProfilesAndCompare(false);
     void loadRuns();
     void loadTelegramStatus();
-  }, [loadProfilesAndCompare, loadRuns, loadTelegramStatus]);
+  }, [currentUser, loadProfilesAndCompare, loadRuns, loadTelegramStatus]);
 
-  // Subscribe to real-time SSE sync events
+  // Subscribe to real-time SSE sync events once authenticated
   useEffect(() => {
+    if (!currentUser) return;
     return subscribeSyncEvents((event: SyncEvent) => {
       if (event.type === 'run_started' && event.run) {
         setRunningRuleIds((prev) => new Set(prev).add(event.ruleId));
@@ -189,7 +272,7 @@ export function App() {
         setRuns((prev) => [event.run!, ...prev.filter((r) => r.id !== event.run!.id)]);
       }
     });
-  }, []);
+  }, [currentUser]);
 
   const handleToggleProfileColumn = useCallback(
     (profileId: string) => {
@@ -296,7 +379,6 @@ export function App() {
     return runs.find((r) => r.repoSlug === selectedSlug) ?? null;
   }, [runs, selectedSlug]);
 
-  // Unique repos that have either missing sides or diverged branches
   const issueCount = useMemo(() => {
     if (!compare) return 0;
     return compare.rows.filter((r) => r.hasMissing || r.hasDiverged).length;
@@ -304,9 +386,40 @@ export function App() {
 
   const enabledRulesCount = compare?.summary.enabledRules ?? 0;
 
+  if (checkingAuth) {
+    return (
+      <div
+        className="flex h-full w-full items-center justify-center text-[13px]"
+        style={{ background: 'var(--bg)', color: 'var(--fg-muted)' }}
+      >
+        Checking session…
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <LoginView
+        oauthMode={authStatus?.oauthMode ?? 'native'}
+        oauthCallbackUrl={
+          authStatus?.oauthCallbackUrl ?? 'http://127.0.0.1:4170/api/auth/atproto/callback'
+        }
+        initialError={authError}
+        dark={dark}
+        onToggleTheme={() => setDark((d) => !d)}
+        onAuthenticated={(status) => {
+          setAuthError(null);
+          setAuthStatus(status);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="flex h-full w-full overflow-hidden" style={{ background: 'var(--bg)' }}>
       <Sidebar
+        user={currentUser}
+        onLogout={() => void handleLogout()}
         activeTab={activeTab}
         onSelectTab={(tab) => {
           setActiveTab(tab);
@@ -354,6 +467,7 @@ export function App() {
 
         {activeTab === 'profiles' && (
           <ProfilesView
+            user={currentUser}
             profiles={profiles}
             initialProvider={presetProvider}
             onProfilesChanged={async () => {
@@ -384,6 +498,7 @@ export function App() {
 
         {activeTab === 'settings' && (
           <SettingsView
+            user={currentUser}
             onConfigChanged={() => {
               void loadTelegramStatus();
               void loadRuns();

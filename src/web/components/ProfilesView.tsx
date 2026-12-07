@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, GitCompareArrows, Plus, Server, X } from 'lucide-react';
-import type { GhCliStatus, Profile, ProviderType, TgCliStatus } from '../../shared/types';
+import type { AuthUser, GhCliStatus, Profile, ProviderType, TgCliStatus } from '../../shared/types';
 import { api, type LocalSshKeyInfo } from '../lib/api';
 import { ProviderIcon } from './ProviderIcon';
 import { Chip, errorMessage } from './profiles/ui';
@@ -11,6 +11,7 @@ import { TangledConnectForm } from './profiles/TangledConnectForm';
 import { GenericGitConnectForm } from './profiles/GenericGitConnectForm';
 
 export interface ProfilesViewProps {
+  user: AuthUser;
   profiles: Profile[];
   initialProvider?: ProviderType;
   onProfilesChanged: () => Promise<void>;
@@ -32,7 +33,7 @@ const tabClass = (active: boolean) =>
    cursor-pointer border ${active ? ACTIVE_TAB : 'text-[var(--fg-secondary)] border-transparent'}`;
 
 export function ProfilesView({
-  profiles, initialProvider, onProfilesChanged, onNavigateCompare,
+  user, profiles, initialProvider, onProfilesChanged, onNavigateCompare,
 }: ProfilesViewProps) {
   const [provider, setProvider] = useState<ProviderType>(initialProvider ?? 'github');
   const [localKeys, setLocalKeys] = useState<LocalSshKeyInfo[]>([]);
@@ -49,8 +50,18 @@ export function ProfilesView({
     if (initialProvider) setProvider(initialProvider);
   }, [initialProvider]);
 
-  // Detect local SSH keys and the gh CLI once, in parallel.
+  // Detect host-local SSH keys and gh/tg CLIs only for the server admin.
   useEffect(() => {
+    if (!user.isAdmin) {
+      setLocalKeys([]);
+      setKeysError(null);
+      setGhStatus(null);
+      setGhDetecting(false);
+      setTgStatus(null);
+      setTgDetecting(false);
+      return;
+    }
+
     let cancelled = false;
 
     void (async () => {
@@ -89,7 +100,7 @@ export function ProfilesView({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [user.isAdmin]);
 
   async function handleConnected(message: string) {
     setBanner({ tone: 'success', message });

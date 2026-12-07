@@ -1,4 +1,5 @@
 import type {
+  AuthStatusResponse,
   BatchSyncRuleInput,
   BranchDiffEntry,
   CompareResponse,
@@ -27,9 +28,17 @@ import type {
   WebhookConfigInput,
 } from '../../shared/types';
 
+export class AuthRequiredError extends Error {
+  constructor(message = 'Authentication required') {
+    super(message);
+    this.name = 'AuthRequiredError';
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
       ...(init?.headers ?? {}),
@@ -51,6 +60,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
       typeof data === 'object' && data && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `Request failed (HTTP ${res.status})`;
+    if (res.status === 401) {
+      throw new AuthRequiredError(errMsg);
+    }
     throw new Error(errMsg);
   }
 
@@ -72,6 +84,23 @@ export interface TangledSshKeyRecord {
 }
 
 export const api = {
+  // Authentication (ATProto)
+  authMe: () => request<AuthStatusResponse>('/api/auth/me'),
+  startAtprotoOAuth: (handle: string) =>
+    request<{ url: string; oauthMode: 'native' | 'web'; callbackUrl: string }>(
+      '/api/auth/atproto/start',
+      {
+        method: 'POST',
+        body: JSON.stringify({ handle }),
+      }
+    ),
+  loginAtprotoPassword: (handle: string, password: string, pdsUrl?: string) =>
+    request<AuthStatusResponse>('/api/auth/atproto/password', {
+      method: 'POST',
+      body: JSON.stringify({ handle, password, ...(pdsUrl ? { pdsUrl } : {}) }),
+    }),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
   // Profiles
   listProfiles: () => request<{ profiles: Profile[] }>('/api/profiles'),
   createProfile: (input: CreateProfileInput & { skipVerify?: boolean }) =>

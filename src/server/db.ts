@@ -1,25 +1,64 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { decryptJson, encryptJson, getDataDir } from './crypto.js';
 import type {
+  AuthUser,
   CreateProfileInput,
   NotificationRecord,
   Profile,
   ProfileCredentials,
+  RemoteRepo,
   SyncRule,
   SyncRun,
   SyncRunStatus,
   SyncTrigger,
   UpdateProfileInput,
   UpsertSyncRuleInput,
-  RemoteRepo,
 } from '../shared/types.js';
 
+export const DEFAULT_USER_ID = 'default';
+export const LEGACY_OWNER_USER_ID = 'legacy-owner';
+
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  did TEXT NOT NULL UNIQUE,
+  handle TEXT NOT NULL,
+  display_name TEXT,
+  avatar_url TEXT,
+  pds_url TEXT,
+  is_admin INTEGER NOT NULL DEFAULT 0,
+  auth_method TEXT NOT NULL DEFAULT 'atproto_oauth',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions (user_id);
+
+CREATE TABLE IF NOT EXISTS oauth_states (
+  key TEXT PRIMARY KEY,
+  value_encrypted TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_sessions (
+  did TEXT PRIMARY KEY,
+  value_encrypted TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS profiles (
   id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'default',
   name TEXT NOT NULL,
   provider TEXT NOT NULL,
   username TEXT NOT NULL DEFAULT '',
@@ -40,6 +79,7 @@ CREATE TABLE IF NOT EXISTS profiles (
 
 CREATE TABLE IF NOT EXISTS sync_rules (
   id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'default',
   repo_slug TEXT NOT NULL,
   profile_a_id TEXT NOT NULL,
   profile_b_id TEXT NOT NULL,
@@ -67,6 +107,7 @@ CREATE INDEX IF NOT EXISTS idx_sync_rules_slug ON sync_rules (repo_slug);
 
 CREATE TABLE IF NOT EXISTS sync_runs (
   id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'default',
   rule_id TEXT NOT NULL,
   repo_slug TEXT NOT NULL,
   profile_a_id TEXT NOT NULL,
@@ -91,14 +132,17 @@ CREATE TABLE IF NOT EXISTS repo_cache (
 );
 
 CREATE TABLE IF NOT EXISTS app_settings (
-  key TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  key TEXT NOT NULL,
   value_json TEXT NOT NULL,
   encrypted INTEGER NOT NULL DEFAULT 0,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, key)
 );
 
 CREATE TABLE IF NOT EXISTS notification_log (
   id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'default',
   channel TEXT NOT NULL,
   kind TEXT NOT NULL,
   repo_slug TEXT,
@@ -111,10 +155,12 @@ CREATE TABLE IF NOT EXISTS notification_log (
 CREATE INDEX IF NOT EXISTS idx_notification_log_created ON notification_log (created_at DESC);
 
 CREATE TABLE IF NOT EXISTS drift_state (
-  repo_slug TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  repo_slug TEXT NOT NULL,
   fingerprint TEXT NOT NULL,
   last_alerted_at TEXT NOT NULL,
-  resolved_at TEXT
+  resolved_at TEXT,
+  PRIMARY KEY (user_id, repo_slug)
 );
 `;
 
@@ -127,6 +173,7 @@ export interface ProfileMetaPatch {
 }
 
 export interface QuerySyncRunsOptions {
+  userId?: string;
   limit?: number;
   offset?: number;
   repoSlug?: string;
@@ -135,52 +182,106 @@ export interface QuerySyncRunsOptions {
   perRepo?: number;
 }
 
+export interface UpsertUserInput {
+  did: string;
+  handle: string;
+  displayName?: string;
+  avatarUrl?: string;
+  pdsUrl?: string;
+  isAdmin?: boolean;
+  authMethod: 'atproto_oauth' | 'atproto_password';
+}
+
 export interface Db {
-  listProfiles(): Profile[];
-  getProfile(id: string): Profile | null;
-  getProfileWithCredentials(id: string): { profile: Profile; credentials: ProfileCredentials } | null;
-  createProfile(input: CreateProfileInput, credentials: ProfileCredentials): Profile;
+  // Users & sessions
+  upsertUser(input: UpsertUserInput): AuthUser;
+  getUserById(id: string): AuthUser | null;
+  getUserByDid(did: string): AuthUser | null;
+  listUsers(): AuthUser[];
+  countUsers(): number;
+  claimLegacyOwnerData(targetUserId: string): number;
+
+  createUserSession(userId: string, ttlDays?: number): { sessionId: string; expiresAt: string };
+  getUserBySessionId(sessionId: string): AuthUser | null;
+  deleteUserSession(sessionId: string): void;
+  pruneExpiredSessions(): number;
+
+  // ATProto OAuth stores (encrypted at rest)
+  getOAuthState(key: string): Record<string, unknown> | null;
+  setOAuthState(key: string, value: Record<string, unknown>): void;
+  deleteOAuthState(key: string): void;
+  getOAuthSession(did: string): Record<string, unknown> | null;
+  setOAuthSession(did: string, value: Record<string, unknown>): void;
+  deleteOAuthSession(did: string): void;
+
+  // Profiles
+  listProfiles(userId?: string): Profile[];
+  getProfile(id: string, userId?: string): Profile | null;
+  getProfileWithCredentials(
+    id: string,
+    userId?: string
+  ): { profile: Profile; credentials: ProfileCredentials } | null;
+  createProfile(input: CreateProfileInput, credentials: ProfileCredentials, userId?: string): Profile;
   updateProfile(
     id: string,
     patch: UpdateProfileInput & ProfileMetaPatch,
-    credentialsPatch?: Partial<ProfileCredentials>
+    credentialsPatch?: Partial<ProfileCredentials>,
+    userId?: string
   ): Profile | null;
-  deleteProfile(id: string): void;
+  deleteProfile(id: string, userId?: string): boolean;
 
-  listSyncRules(): SyncRule[];
-  getSyncRule(id: string): SyncRule | null;
-  upsertSyncRule(input: UpsertSyncRuleInput): SyncRule;
-  deleteSyncRule(id: string): void;
+  // Sync rules
+  listSyncRules(userId?: string): SyncRule[];
+  getSyncRule(id: string, userId?: string): SyncRule | null;
+  getSyncRuleUserId(id: string): string | null;
+  upsertSyncRule(input: UpsertSyncRuleInput, userId?: string): SyncRule;
+  deleteSyncRule(id: string, userId?: string): boolean;
   updateSyncRuleRunState(
     id: string,
-    state: { lastRunAt?: string; lastStatus?: SyncRunStatus; lastMessage?: string }
+    state: { lastRunAt?: string; lastStatus?: SyncRunStatus; lastMessage?: string },
+    userId?: string
   ): void;
 
-  insertSyncRun(run: SyncRun): SyncRun;
+  // Sync runs
+  insertSyncRun(run: SyncRun, userId?: string): SyncRun;
   updateSyncRun(run: SyncRun): void;
   markInterruptedRuns(): number;
-  listSyncRuns(limit?: number, repoSlug?: string): SyncRun[];
+  listSyncRuns(limit?: number, repoSlug?: string, userId?: string): SyncRun[];
   querySyncRuns(options?: QuerySyncRunsOptions): { runs: SyncRun[]; total: number; hasMore: boolean };
-  getSyncRun(id: string): SyncRun | null;
+  getSyncRun(id: string, userId?: string): SyncRun | null;
 
+  // Repo cache (keyed by profile_id, which belongs to a single user)
   saveRepoCache(profileId: string, repos: RemoteRepo[]): void;
   getRepoCache(profileId: string): { repos: RemoteRepo[]; fetchedAt: string } | null;
 
-  getSetting<T>(key: string): T | null;
-  setSetting<T>(key: string, value: T, encrypted?: boolean): void;
+  // Settings
+  getSetting<T>(key: string, userId?: string): T | null;
+  setSetting<T>(key: string, value: T, encrypted?: boolean, userId?: string): void;
 
-  insertNotification(record: NotificationRecord): NotificationRecord;
-  listNotifications(limit?: number): NotificationRecord[];
+  // Notifications & drift state
+  insertNotification(record: NotificationRecord, userId?: string): NotificationRecord;
+  listNotifications(limit?: number, userId?: string): NotificationRecord[];
 
-  getDriftState(repoSlug: string): { repoSlug: string; fingerprint: string; lastAlertedAt: string; resolvedAt?: string } | null;
-  listActiveDriftStates(): Array<{ repoSlug: string; fingerprint: string; lastAlertedAt: string }>;
-  upsertDriftState(repoSlug: string, fingerprint: string, lastAlertedAt: string): void;
-  markDriftResolved(repoSlug: string, resolvedAt: string): void;
+  getDriftState(
+    repoSlug: string,
+    userId?: string
+  ): { repoSlug: string; fingerprint: string; lastAlertedAt: string; resolvedAt?: string } | null;
+  listActiveDriftStates(
+    userId?: string
+  ): Array<{ repoSlug: string; fingerprint: string; lastAlertedAt: string }>;
+  upsertDriftState(repoSlug: string, fingerprint: string, lastAlertedAt: string, userId?: string): void;
+  markDriftResolved(repoSlug: string, resolvedAt: string, userId?: string): void;
 
   close(): void;
 }
 
 export type GitSyncDb = Db;
+
+function tableColumns(sqlite: DatabaseSync, tableName: string): string[] {
+  return (
+    sqlite.prepare(`PRAGMA table_info(${tableName})`).all() as unknown as Array<{ name: string }>
+  ).map((c) => c.name);
+}
 
 export function createDb(dataDir?: string): Db {
   const keyDir = dataDir && dataDir !== ':memory:' ? dataDir : undefined;
@@ -193,29 +294,417 @@ export function createDb(dataDir?: string): Db {
   sqlite.exec('PRAGMA foreign_keys = ON;');
   sqlite.exec(SCHEMA);
 
-  // Safe additive column migrations for existing databases
-  const ruleCols = (sqlite.prepare('PRAGMA table_info(sync_rules)').all() as unknown as Array<{ name: string }>).map(
-    (c) => c.name
-  );
+  const now = () => new Date().toISOString();
+
+  function readCredentials(encrypted: string | null): ProfileCredentials {
+    if (!encrypted) {
+      return {};
+    }
+    try {
+      return decryptJson<ProfileCredentials>(encrypted, keyDir);
+    } catch {
+      // Key rotated or corrupted store: treat as no credentials rather than crashing.
+      return {};
+    }
+  }
+
+  // ---------- Safe additive migrations for existing single-user databases ----------
+  const ruleCols = tableColumns(sqlite, 'sync_rules');
   if (!ruleCols.includes('prune_deleted_branches')) {
     sqlite.exec('ALTER TABLE sync_rules ADD COLUMN prune_deleted_branches INTEGER NOT NULL DEFAULT 0;');
   }
   if (!ruleCols.includes('sync_default_branch')) {
     sqlite.exec('ALTER TABLE sync_rules ADD COLUMN sync_default_branch INTEGER NOT NULL DEFAULT 0;');
   }
-  const runCols = (sqlite.prepare('PRAGMA table_info(sync_runs)').all() as unknown as Array<{ name: string }>).map(
-    (c) => c.name
-  );
+  const runCols = tableColumns(sqlite, 'sync_runs');
   if (!runCols.includes('trigger_source')) {
     sqlite.exec("ALTER TABLE sync_runs ADD COLUMN trigger_source TEXT NOT NULL DEFAULT 'manual';");
   }
 
-  const now = () => new Date().toISOString();
+  // Multi-user migration: detect whether this is a legacy single-user DB lacking user_id columns
+  const profileCols = tableColumns(sqlite, 'profiles');
+  const notifCols = tableColumns(sqlite, 'notification_log');
+  const settingsCols = tableColumns(sqlite, 'app_settings');
+  const driftCols = tableColumns(sqlite, 'drift_state');
+
+  const needsMultiUserMigration =
+    !profileCols.includes('user_id') ||
+    !ruleCols.includes('user_id') ||
+    !runCols.includes('user_id') ||
+    !notifCols.includes('user_id') ||
+    !settingsCols.includes('user_id') ||
+    !driftCols.includes('user_id');
+
+  if (needsMultiUserMigration) {
+    sqlite.exec('BEGIN IMMEDIATE;');
+    try {
+      if (!profileCols.includes('user_id')) {
+        sqlite.exec(`ALTER TABLE profiles ADD COLUMN user_id TEXT NOT NULL DEFAULT '${LEGACY_OWNER_USER_ID}';`);
+      }
+      if (!ruleCols.includes('user_id')) {
+        sqlite.exec(`ALTER TABLE sync_rules ADD COLUMN user_id TEXT NOT NULL DEFAULT '${LEGACY_OWNER_USER_ID}';`);
+      }
+      if (!runCols.includes('user_id')) {
+        sqlite.exec(`ALTER TABLE sync_runs ADD COLUMN user_id TEXT NOT NULL DEFAULT '${LEGACY_OWNER_USER_ID}';`);
+      }
+      if (!notifCols.includes('user_id')) {
+        sqlite.exec(
+          `ALTER TABLE notification_log ADD COLUMN user_id TEXT NOT NULL DEFAULT '${LEGACY_OWNER_USER_ID}';`
+        );
+      }
+
+      // Check whether any legacy data exists
+      const profileCount = Number(
+        (sqlite.prepare('SELECT COUNT(*) AS cnt FROM profiles').get() as { cnt: number }).cnt ?? 0
+      );
+      const settingsCount = Number(
+        (sqlite.prepare('SELECT COUNT(*) AS cnt FROM app_settings').get() as { cnt: number }).cnt ?? 0
+      );
+
+      let ownerUserId = LEGACY_OWNER_USER_ID;
+
+      if (profileCount > 0 || settingsCount > 0) {
+        // Resolve the existing single-user owner from GITSYNC_OWNER_DID or an existing Tangled profile DID
+        const envDid = process.env.GITSYNC_OWNER_DID?.trim();
+        const tangledRow = sqlite
+          .prepare(
+            `SELECT username, did, base_url, avatar_url, encrypted_credentials
+             FROM profiles
+             WHERE provider = 'tangled' AND did IS NOT NULL AND did != ''
+             ORDER BY created_at ASC
+             LIMIT 1`
+          )
+          .get() as
+          | {
+              username: string;
+              did: string;
+              base_url: string | null;
+              avatar_url: string | null;
+              encrypted_credentials: string | null;
+            }
+          | undefined;
+
+        const ownerDid = envDid || tangledRow?.did?.trim();
+        if (ownerDid) {
+          const existingOwner = sqlite
+            .prepare('SELECT id FROM users WHERE did = ?')
+            .get(ownerDid) as { id: string } | undefined;
+
+          if (existingOwner) {
+            ownerUserId = existingOwner.id;
+          } else {
+            const creds = tangledRow ? readCredentials(tangledRow.encrypted_credentials) : {};
+            const ownerHandle =
+              process.env.GITSYNC_OWNER_HANDLE?.trim() || tangledRow?.username?.trim() || ownerDid;
+            const ownerPds = tangledRow?.base_url || creds.pdsUrl || null;
+            const ts = now();
+            ownerUserId = randomUUID();
+            sqlite
+              .prepare(
+                `INSERT INTO users
+                  (id, did, handle, display_name, avatar_url, pds_url, is_admin, auth_method, created_at, updated_at)
+                 VALUES (?, ?, ?, NULL, ?, ?, 1, 'atproto_oauth', ?, ?)`
+              )
+              .run(ownerUserId, ownerDid, ownerHandle, tangledRow?.avatar_url ?? null, ownerPds, ts, ts);
+          }
+
+          sqlite
+            .prepare(`UPDATE profiles SET user_id = ? WHERE user_id IN (?, ?)`)
+            .run(ownerUserId, LEGACY_OWNER_USER_ID, DEFAULT_USER_ID);
+          sqlite
+            .prepare(`UPDATE sync_rules SET user_id = ? WHERE user_id IN (?, ?)`)
+            .run(ownerUserId, LEGACY_OWNER_USER_ID, DEFAULT_USER_ID);
+          sqlite
+            .prepare(`UPDATE sync_runs SET user_id = ? WHERE user_id IN (?, ?)`)
+            .run(ownerUserId, LEGACY_OWNER_USER_ID, DEFAULT_USER_ID);
+          sqlite
+            .prepare(`UPDATE notification_log SET user_id = ? WHERE user_id IN (?, ?)`)
+            .run(ownerUserId, LEGACY_OWNER_USER_ID, DEFAULT_USER_ID);
+        }
+      }
+
+      if (!settingsCols.includes('user_id')) {
+        sqlite.exec(`
+          ALTER TABLE app_settings RENAME TO app_settings_legacy;
+          CREATE TABLE app_settings (
+            user_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value_json TEXT NOT NULL,
+            encrypted INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, key)
+          );
+        `);
+        sqlite
+          .prepare(
+            `INSERT INTO app_settings (user_id, key, value_json, encrypted, updated_at)
+             SELECT ?, key, value_json, encrypted, updated_at FROM app_settings_legacy`
+          )
+          .run(ownerUserId);
+        sqlite.exec('DROP TABLE app_settings_legacy;');
+      }
+
+      if (!driftCols.includes('user_id')) {
+        sqlite.exec(`
+          ALTER TABLE drift_state RENAME TO drift_state_legacy;
+          CREATE TABLE drift_state (
+            user_id TEXT NOT NULL,
+            repo_slug TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            last_alerted_at TEXT NOT NULL,
+            resolved_at TEXT,
+            PRIMARY KEY (user_id, repo_slug)
+          );
+        `);
+        sqlite
+          .prepare(
+            `INSERT INTO drift_state (user_id, repo_slug, fingerprint, last_alerted_at, resolved_at)
+             SELECT ?, repo_slug, fingerprint, last_alerted_at, resolved_at FROM drift_state_legacy`
+          )
+          .run(ownerUserId);
+        sqlite.exec('DROP TABLE drift_state_legacy;');
+      }
+
+      sqlite.exec('COMMIT;');
+    } catch (err) {
+      sqlite.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  // User-scoped indexes (safe to run after migration)
+  sqlite.exec('CREATE INDEX IF NOT EXISTS idx_profiles_user ON profiles (user_id);');
+  sqlite.exec('CREATE INDEX IF NOT EXISTS idx_sync_rules_user ON sync_rules (user_id, repo_slug);');
+  sqlite.exec('CREATE INDEX IF NOT EXISTS idx_sync_runs_user_started ON sync_runs (user_id, started_at DESC);');
+  sqlite.exec(
+    'CREATE INDEX IF NOT EXISTS idx_notification_log_user_created ON notification_log (user_id, created_at DESC);'
+  );
+
+  // ---------- users & sessions ----------
+
+  interface UserRow {
+    id: string;
+    did: string;
+    handle: string;
+    display_name: string | null;
+    avatar_url: string | null;
+    pds_url: string | null;
+    is_admin: number;
+    auth_method: string;
+    created_at: string;
+    updated_at: string;
+  }
+
+  function rowToUser(row: UserRow): AuthUser {
+    return {
+      id: row.id,
+      did: row.did,
+      handle: row.handle,
+      displayName: row.display_name ?? undefined,
+      avatarUrl: row.avatar_url ?? undefined,
+      pdsUrl: row.pds_url ?? undefined,
+      isAdmin: Boolean(row.is_admin),
+      authMethod: row.auth_method === 'atproto_password' ? 'atproto_password' : 'atproto_oauth',
+      createdAt: row.created_at,
+    };
+  }
+
+  const getUserById = (id: string): AuthUser | null => {
+    const row = sqlite.prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRow | undefined;
+    return row ? rowToUser(row) : null;
+  };
+
+  const getUserByDid = (did: string): AuthUser | null => {
+    const row = sqlite.prepare('SELECT * FROM users WHERE did = ?').get(did) as UserRow | undefined;
+    return row ? rowToUser(row) : null;
+  };
+
+  const listUsers = (): AuthUser[] =>
+    (sqlite.prepare('SELECT * FROM users ORDER BY created_at ASC').all() as unknown as UserRow[]).map(
+      rowToUser
+    );
+
+  const countUsers = (): number => {
+    const row = sqlite.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
+    return Number(row?.cnt ?? 0);
+  };
+
+  const upsertUser = (input: UpsertUserInput): AuthUser => {
+    const ts = now();
+    const existing = sqlite.prepare('SELECT * FROM users WHERE did = ?').get(input.did) as
+      | UserRow
+      | undefined;
+
+    if (existing) {
+      const nextAdmin = input.isAdmin !== undefined ? (input.isAdmin ? 1 : 0) : existing.is_admin;
+      sqlite
+        .prepare(
+          `UPDATE users SET
+            handle = ?,
+            display_name = ?,
+            avatar_url = ?,
+            pds_url = ?,
+            is_admin = ?,
+            auth_method = ?,
+            updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          input.handle || existing.handle,
+          input.displayName !== undefined ? input.displayName : existing.display_name,
+          input.avatarUrl !== undefined ? input.avatarUrl : existing.avatar_url,
+          input.pdsUrl !== undefined ? input.pdsUrl : existing.pds_url,
+          nextAdmin,
+          input.authMethod,
+          ts,
+          existing.id
+        );
+      return getUserById(existing.id)!;
+    }
+
+    const id = randomUUID();
+    const isFirstUser = countUsers() === 0;
+    const isAdmin = input.isAdmin !== undefined ? input.isAdmin : isFirstUser;
+    sqlite
+      .prepare(
+        `INSERT INTO users
+          (id, did, handle, display_name, avatar_url, pds_url, is_admin, auth_method, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.did,
+        input.handle,
+        input.displayName ?? null,
+        input.avatarUrl ?? null,
+        input.pdsUrl ?? null,
+        isAdmin ? 1 : 0,
+        input.authMethod,
+        ts,
+        ts
+      );
+    return getUserById(id)!;
+  };
+
+  const claimLegacyOwnerData = (targetUserId: string): number => {
+    let total = 0;
+    for (const table of ['profiles', 'sync_rules', 'sync_runs', 'notification_log']) {
+      const res = sqlite
+        .prepare(`UPDATE ${table} SET user_id = ? WHERE user_id = ?`)
+        .run(targetUserId, LEGACY_OWNER_USER_ID);
+      total += Number(res.changes ?? 0);
+    }
+    const settingsRes = sqlite
+      .prepare(`UPDATE OR IGNORE app_settings SET user_id = ? WHERE user_id = ?`)
+      .run(targetUserId, LEGACY_OWNER_USER_ID);
+    total += Number(settingsRes.changes ?? 0);
+    const driftRes = sqlite
+      .prepare(`UPDATE OR IGNORE drift_state SET user_id = ? WHERE user_id = ?`)
+      .run(targetUserId, LEGACY_OWNER_USER_ID);
+    total += Number(driftRes.changes ?? 0);
+    return total;
+  };
+
+  const createUserSession = (
+    userId: string,
+    ttlDays = 30
+  ): { sessionId: string; expiresAt: string } => {
+    const sessionId = randomBytes(32).toString('base64url');
+    const createdAt = now();
+    const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60_000).toISOString();
+    sqlite
+      .prepare(
+        `INSERT INTO user_sessions (id, user_id, created_at, expires_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(sessionId, userId, createdAt, expiresAt, createdAt);
+    return { sessionId, expiresAt };
+  };
+
+  const getUserBySessionId = (sessionId: string): AuthUser | null => {
+    if (!sessionId) return null;
+    const row = sqlite
+      .prepare('SELECT id, user_id, expires_at FROM user_sessions WHERE id = ?')
+      .get(sessionId) as { id: string; user_id: string; expires_at: string } | undefined;
+    if (!row) return null;
+    if (Date.parse(row.expires_at) <= Date.now()) {
+      sqlite.prepare('DELETE FROM user_sessions WHERE id = ?').run(sessionId);
+      return null;
+    }
+    sqlite.prepare('UPDATE user_sessions SET last_seen_at = ? WHERE id = ?').run(now(), sessionId);
+    return getUserById(row.user_id);
+  };
+
+  const deleteUserSession = (sessionId: string): void => {
+    sqlite.prepare('DELETE FROM user_sessions WHERE id = ?').run(sessionId);
+  };
+
+  const pruneExpiredSessions = (): number => {
+    const res = sqlite.prepare('DELETE FROM user_sessions WHERE expires_at <= ?').run(now());
+    return Number(res.changes ?? 0);
+  };
+
+  // ---------- OAuth state & session stores ----------
+
+  const getOAuthState = (key: string): Record<string, unknown> | null => {
+    const row = sqlite
+      .prepare('SELECT value_encrypted FROM oauth_states WHERE key = ?')
+      .get(key) as { value_encrypted: string } | undefined;
+    if (!row) return null;
+    try {
+      return decryptJson<Record<string, unknown>>(row.value_encrypted, keyDir);
+    } catch {
+      return null;
+    }
+  };
+
+  const setOAuthState = (key: string, value: Record<string, unknown>): void => {
+    const encrypted = encryptJson(value, keyDir);
+    sqlite
+      .prepare(
+        `INSERT INTO oauth_states (key, value_encrypted, created_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT (key) DO UPDATE SET value_encrypted = excluded.value_encrypted, created_at = excluded.created_at`
+      )
+      .run(key, encrypted, now());
+  };
+
+  const deleteOAuthState = (key: string): void => {
+    sqlite.prepare('DELETE FROM oauth_states WHERE key = ?').run(key);
+  };
+
+  const getOAuthSession = (did: string): Record<string, unknown> | null => {
+    const row = sqlite
+      .prepare('SELECT value_encrypted FROM oauth_sessions WHERE did = ?')
+      .get(did) as { value_encrypted: string } | undefined;
+    if (!row) return null;
+    try {
+      return decryptJson<Record<string, unknown>>(row.value_encrypted, keyDir);
+    } catch {
+      return null;
+    }
+  };
+
+  const setOAuthSession = (did: string, value: Record<string, unknown>): void => {
+    const encrypted = encryptJson(value, keyDir);
+    sqlite
+      .prepare(
+        `INSERT INTO oauth_sessions (did, value_encrypted, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT (did) DO UPDATE SET value_encrypted = excluded.value_encrypted, updated_at = excluded.updated_at`
+      )
+      .run(did, encrypted, now());
+  };
+
+  const deleteOAuthSession = (did: string): void => {
+    sqlite.prepare('DELETE FROM oauth_sessions WHERE did = ?').run(did);
+  };
 
   // ---------- profiles ----------
 
   interface ProfileRow {
     id: string;
+    user_id: string;
     name: string;
     provider: string;
     username: string;
@@ -256,60 +745,64 @@ export function createDb(dataDir?: string): Db {
     };
   }
 
-  function readCredentials(encrypted: string | null): ProfileCredentials {
-    if (!encrypted) {
-      return {};
-    }
-    try {
-      return decryptJson<ProfileCredentials>(encrypted, keyDir);
-    } catch {
-      // Key rotated or corrupted store: treat as no credentials rather than crashing.
-      return {};
-    }
+  function hasUsableCredentials(credentials: ProfileCredentials): boolean {
+    return Boolean(
+      credentials.token ||
+        credentials.accessJwt ||
+        credentials.authSource === 'tg-cli' ||
+        credentials.authSource === 'atproto-oauth'
+    );
   }
 
-  function getProfileRow(id: string): ProfileRow | null {
-    const stmt = sqlite.prepare('SELECT * FROM profiles WHERE id = ?');
-    const row = stmt.get(id) as ProfileRow | undefined;
+  function getProfileRow(id: string, userId?: string): ProfileRow | null {
+    const row = userId
+      ? (sqlite
+          .prepare('SELECT * FROM profiles WHERE id = ? AND user_id = ?')
+          .get(id, userId) as ProfileRow | undefined)
+      : (sqlite.prepare('SELECT * FROM profiles WHERE id = ?').get(id) as ProfileRow | undefined);
     return row ?? null;
   }
 
-  const listProfiles = (): Profile[] =>
-    (sqlite.prepare('SELECT * FROM profiles ORDER BY created_at ASC').all() as unknown as ProfileRow[]).map(
-      rowToProfile
-    );
+  const listProfiles = (userId = DEFAULT_USER_ID): Profile[] =>
+    (
+      sqlite
+        .prepare('SELECT * FROM profiles WHERE user_id = ? ORDER BY created_at ASC')
+        .all(userId) as unknown as ProfileRow[]
+    ).map(rowToProfile);
 
-  const getProfile = (id: string): Profile | null => {
-    const row = getProfileRow(id);
+  const getProfile = (id: string, userId?: string): Profile | null => {
+    const row = getProfileRow(id, userId);
     return row ? rowToProfile(row) : null;
   };
 
   const getProfileWithCredentials = (
-    id: string
+    id: string,
+    userId?: string
   ): { profile: Profile; credentials: ProfileCredentials } | null => {
-    const row = getProfileRow(id);
+    const row = getProfileRow(id, userId);
     if (!row) return null;
     return { profile: rowToProfile(row), credentials: readCredentials(row.encrypted_credentials) };
   };
 
-  const createProfile = (input: CreateProfileInput, credentials: ProfileCredentials): Profile => {
+  const createProfile = (
+    input: CreateProfileInput,
+    credentials: ProfileCredentials,
+    userId = DEFAULT_USER_ID
+  ): Profile => {
     const timestamp = now();
     const id = randomUUID();
-    // hasCredentials reflects whether a usable token or CLI session source is stored.
-    const hasCreds = Boolean(
-      credentials.token || credentials.accessJwt || credentials.authSource === 'tg-cli'
-    );
-    const encrypted = hasCreds ? encryptJson(credentials, keyDir) : null;
+    const encrypted = hasUsableCredentials(credentials) ? encryptJson(credentials, keyDir) : null;
     sqlite
       .prepare(
         `INSERT INTO profiles
-          (id, name, provider, username, did, base_url, knot_url, transport, ssh_key_path,
+          (id, user_id, name, provider, username, did, base_url, knot_url, transport, ssh_key_path,
            encrypted_credentials, read_only, avatar_url, last_verified_at, last_synced_at,
            last_error, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
+        userId,
         input.name,
         input.provider,
         input.username ?? '',
@@ -329,17 +822,16 @@ export function createDb(dataDir?: string): Db {
       );
     const row = getProfileRow(id);
     if (!row) throw new Error(`Profile ${id} disappeared right after insert`);
-    // rowToProfile derives hasCredentials from encrypted_credentials; for a
-    // read-only profile with no token the stored value is null, which matches.
     return rowToProfile(row);
   };
 
   const updateProfile = (
     id: string,
     patch: UpdateProfileInput & ProfileMetaPatch,
-    credentialsPatch?: Partial<ProfileCredentials>
+    credentialsPatch?: Partial<ProfileCredentials>,
+    userId?: string
   ): Profile | null => {
-    const row = getProfileRow(id);
+    const row = getProfileRow(id, userId);
     if (!row) return null;
 
     const sets: string[] = [];
@@ -365,40 +857,41 @@ export function createDb(dataDir?: string): Db {
     let credentials = readCredentials(row.encrypted_credentials);
     if (credentialsPatch) {
       credentials = { ...credentials, ...credentialsPatch };
-      // Remove explicitly-cleared keys (undefined in the patch means "leave as-is",
-      // so clearing a credential is done by passing an empty string, which we drop).
       for (const key of Object.keys(credentials) as Array<keyof ProfileCredentials>) {
         if (credentials[key] === '' || credentials[key] === undefined) {
           delete credentials[key];
         }
       }
-      const hasCreds = Boolean(
-        credentials.token || credentials.accessJwt || credentials.authSource === 'tg-cli'
+      push(
+        'encrypted_credentials',
+        hasUsableCredentials(credentials) ? encryptJson(credentials, keyDir) : null
       );
-      push('encrypted_credentials', hasCreds ? encryptJson(credentials, keyDir) : null);
     }
 
     push('updated_at', now());
     values.push(id);
     sqlite.prepare(`UPDATE profiles SET ${sets.join(', ')} WHERE id = ?`).run(...values);
 
-    const updated = getProfileRow(id);
+    const updated = getProfileRow(id, userId);
     return updated ? rowToProfile(updated) : null;
   };
 
-  const deleteProfile = (id: string): void => {
-    // Remove rules referencing this profile on either side first.
+  const deleteProfile = (id: string, userId?: string): boolean => {
+    const row = getProfileRow(id, userId);
+    if (!row) return false;
     sqlite
       .prepare('DELETE FROM sync_rules WHERE profile_a_id = ? OR profile_b_id = ?')
       .run(id, id);
     sqlite.prepare('DELETE FROM repo_cache WHERE profile_id = ?').run(id);
     sqlite.prepare('DELETE FROM profiles WHERE id = ?').run(id);
+    return true;
   };
 
   // ---------- sync rules ----------
 
   interface RuleRow {
     id: string;
+    user_id: string;
     repo_slug: string;
     profile_a_id: string;
     profile_b_id: string;
@@ -451,24 +944,35 @@ export function createDb(dataDir?: string): Db {
     };
   }
 
-  const getRuleRow = (id: string): RuleRow | null => {
-    const row = sqlite.prepare('SELECT * FROM sync_rules WHERE id = ?').get(id) as
-      | RuleRow
-      | undefined;
+  const getRuleRow = (id: string, userId?: string): RuleRow | null => {
+    const row = userId
+      ? (sqlite
+          .prepare('SELECT * FROM sync_rules WHERE id = ? AND user_id = ?')
+          .get(id, userId) as RuleRow | undefined)
+      : (sqlite.prepare('SELECT * FROM sync_rules WHERE id = ?').get(id) as RuleRow | undefined);
     return row ?? null;
   };
 
-  const listSyncRules = (): SyncRule[] =>
-    (sqlite.prepare('SELECT * FROM sync_rules ORDER BY repo_slug ASC').all() as unknown as RuleRow[]).map(
-      rowToRule
-    );
+  const listSyncRules = (userId = DEFAULT_USER_ID): SyncRule[] =>
+    (
+      sqlite
+        .prepare('SELECT * FROM sync_rules WHERE user_id = ? ORDER BY repo_slug ASC')
+        .all(userId) as unknown as RuleRow[]
+    ).map(rowToRule);
 
-  const getSyncRule = (id: string): SyncRule | null => {
-    const row = getRuleRow(id);
+  const getSyncRule = (id: string, userId?: string): SyncRule | null => {
+    const row = getRuleRow(id, userId);
     return row ? rowToRule(row) : null;
   };
 
-  const upsertSyncRule = (input: UpsertSyncRuleInput): SyncRule => {
+  const getSyncRuleUserId = (id: string): string | null => {
+    const row = sqlite.prepare('SELECT user_id FROM sync_rules WHERE id = ?').get(id) as
+      | { user_id: string }
+      | undefined;
+    return row?.user_id ?? null;
+  };
+
+  const upsertSyncRule = (input: UpsertSyncRuleInput, userId = DEFAULT_USER_ID): SyncRule => {
     const timestamp = now();
     const normalizedSlug = input.repoSlug.trim().toLowerCase();
     const isBidi = input.direction === 'bidirectional';
@@ -481,20 +985,26 @@ export function createDb(dataDir?: string): Db {
       const existingByPair = sqlite
         .prepare(
           `SELECT id FROM sync_rules
-           WHERE repo_slug = ?
+           WHERE user_id = ?
+             AND repo_slug = ?
              AND ((profile_a_id = ? AND profile_b_id = ?) OR (profile_a_id = ? AND profile_b_id = ?))
            LIMIT 1`
         )
-        .get(normalizedSlug, input.profileAId, input.profileBId, input.profileBId, input.profileAId) as
-        | { id: string }
-        | undefined;
+        .get(
+          userId,
+          normalizedSlug,
+          input.profileAId,
+          input.profileBId,
+          input.profileBId,
+          input.profileAId
+        ) as { id: string } | undefined;
       if (existingByPair) {
         targetId = existingByPair.id;
       }
     }
 
     if (targetId) {
-      const existing = getRuleRow(targetId);
+      const existing = getRuleRow(targetId, userId);
       if (existing) {
         sqlite
           .prepare(
@@ -504,7 +1014,7 @@ export function createDb(dataDir?: string): Db {
               auto_create_missing = ?, target_visibility = ?, allow_public_mirror = ?,
               force_push = ?, prune_deleted_branches = ?, sync_default_branch = ?,
               interval_minutes = ?, updated_at = ?
-            WHERE id = ?`
+            WHERE id = ? AND user_id = ?`
           )
           .run(
             normalizedSlug,
@@ -525,25 +1035,28 @@ export function createDb(dataDir?: string): Db {
             safeSyncDef,
             input.intervalMinutes ?? 0,
             timestamp,
-            targetId
+            targetId,
+            userId
           );
-        const updated = getRuleRow(targetId);
+        const updated = getRuleRow(targetId, userId);
         if (updated) return rowToRule(updated);
       }
     }
-    const id = targetId ?? randomUUID();
+
+    const id = targetId && !getRuleRow(targetId) ? targetId : randomUUID();
     sqlite
       .prepare(
         `INSERT INTO sync_rules
-          (id, repo_slug, profile_a_id, profile_b_id, repo_name_a, repo_name_b, enabled,
+          (id, user_id, repo_slug, profile_a_id, profile_b_id, repo_name_a, repo_name_b, enabled,
            direction, branch_scope, branches_json, sync_tags, auto_create_missing,
            target_visibility, allow_public_mirror, force_push, prune_deleted_branches,
            sync_default_branch, interval_minutes,
            last_run_at, last_status, last_message, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
+        userId,
         normalizedSlug,
         input.profileAId,
         input.profileBId,
@@ -567,23 +1080,29 @@ export function createDb(dataDir?: string): Db {
         timestamp,
         timestamp
       );
-    const row = getRuleRow(id);
+    const row = getRuleRow(id, userId);
     if (!row) throw new Error(`Sync rule ${id} disappeared right after insert`);
     return rowToRule(row);
   };
 
-  const deleteSyncRule = (id: string): void => {
-    sqlite.prepare('DELETE FROM sync_rules WHERE id = ?').run(id);
+  const deleteSyncRule = (id: string, userId?: string): boolean => {
+    const res = userId
+      ? sqlite.prepare('DELETE FROM sync_rules WHERE id = ? AND user_id = ?').run(id, userId)
+      : sqlite.prepare('DELETE FROM sync_rules WHERE id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
   };
 
   const updateSyncRuleRunState = (
     id: string,
-    state: { lastRunAt?: string; lastStatus?: SyncRunStatus; lastMessage?: string }
+    state: { lastRunAt?: string; lastStatus?: SyncRunStatus; lastMessage?: string },
+    userId?: string
   ): void => {
-    const row = getRuleRow(id);
+    const row = getRuleRow(id, userId);
     if (!row) return;
     sqlite
-      .prepare('UPDATE sync_rules SET last_run_at = ?, last_status = ?, last_message = ?, updated_at = ? WHERE id = ?')
+      .prepare(
+        'UPDATE sync_rules SET last_run_at = ?, last_status = ?, last_message = ?, updated_at = ? WHERE id = ?'
+      )
       .run(
         state.lastRunAt ?? row.last_run_at,
         state.lastStatus ?? row.last_status,
@@ -597,6 +1116,7 @@ export function createDb(dataDir?: string): Db {
 
   interface RunRow {
     id: string;
+    user_id: string;
     rule_id: string;
     repo_slug: string;
     profile_a_id: string;
@@ -633,16 +1153,17 @@ export function createDb(dataDir?: string): Db {
     };
   }
 
-  const insertSyncRun = (run: SyncRun): SyncRun => {
+  const insertSyncRun = (run: SyncRun, userId = DEFAULT_USER_ID): SyncRun => {
     sqlite
       .prepare(
         `INSERT INTO sync_runs
-          (id, rule_id, repo_slug, profile_a_id, profile_b_id, direction, branch_scope,
+          (id, user_id, rule_id, repo_slug, profile_a_id, profile_b_id, direction, branch_scope,
            dry_run, trigger_source, status, summary, changes_json, logs_json, started_at, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         run.id,
+        userId,
         run.ruleId,
         run.repoSlug,
         run.profileAId,
@@ -692,29 +1213,30 @@ export function createDb(dataDir?: string): Db {
     return Number(res.changes ?? 0);
   };
 
-  const listSyncRuns = (limit = 50, repoSlug?: string): SyncRun[] => {
+  const listSyncRuns = (limit = 50, repoSlug?: string, userId = DEFAULT_USER_ID): SyncRun[] => {
     const effectiveLimit = Math.max(1, limit);
     const rows = repoSlug
       ? (sqlite
           .prepare(
-            'SELECT * FROM sync_runs WHERE repo_slug = ? ORDER BY started_at DESC LIMIT ?'
+            'SELECT * FROM sync_runs WHERE user_id = ? AND repo_slug = ? ORDER BY started_at DESC LIMIT ?'
           )
-          .all(repoSlug, effectiveLimit) as unknown as RunRow[])
+          .all(userId, repoSlug, effectiveLimit) as unknown as RunRow[])
       : (sqlite
-          .prepare('SELECT * FROM sync_runs ORDER BY started_at DESC LIMIT ?')
-          .all(effectiveLimit) as unknown as RunRow[]);
+          .prepare('SELECT * FROM sync_runs WHERE user_id = ? ORDER BY started_at DESC LIMIT ?')
+          .all(userId, effectiveLimit) as unknown as RunRow[]);
     return rows.map(rowToRun);
   };
 
   const querySyncRuns = (
     options: QuerySyncRunsOptions = {}
   ): { runs: SyncRun[]; total: number; hasMore: boolean } => {
+    const userId = options.userId ?? DEFAULT_USER_ID;
     const limit = Math.min(200, Math.max(1, options.limit ?? 50));
     const offset = Math.max(0, options.offset ?? 0);
     const perRepo = options.perRepo && options.perRepo > 0 ? Math.floor(options.perRepo) : 0;
 
-    const where: string[] = [];
-    const params: SQLInputValue[] = [];
+    const where: string[] = ['user_id = ?'];
+    const params: SQLInputValue[] = [userId];
     if (options.repoSlug) {
       where.push('repo_slug = ?');
       params.push(options.repoSlug.trim().toLowerCase());
@@ -727,7 +1249,7 @@ export function createDb(dataDir?: string): Db {
       where.push('trigger_source = ?');
       params.push(options.trigger);
     }
-    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const whereSql = `WHERE ${where.join(' AND ')}`;
 
     if (perRepo > 0) {
       const cte = `
@@ -742,7 +1264,9 @@ export function createDb(dataDir?: string): Db {
         .get(...params, perRepo) as { cnt: number } | undefined;
       const total = Number(countRow?.cnt ?? 0);
       const rows = sqlite
-        .prepare(`${cte} SELECT * FROM ranked WHERE rn <= ? ORDER BY started_at DESC LIMIT ? OFFSET ?`)
+        .prepare(
+          `${cte} SELECT * FROM ranked WHERE rn <= ? ORDER BY started_at DESC LIMIT ? OFFSET ?`
+        )
         .all(...params, perRepo, limit, offset) as unknown as RunRow[];
       return {
         runs: rows.map(rowToRun),
@@ -765,17 +1289,18 @@ export function createDb(dataDir?: string): Db {
     };
   };
 
-  const getSyncRun = (id: string): SyncRun | null => {
-    const row = sqlite.prepare('SELECT * FROM sync_runs WHERE id = ?').get(id) as
-      | RunRow
-      | undefined;
+  const getSyncRun = (id: string, userId?: string): SyncRun | null => {
+    const row = userId
+      ? (sqlite
+          .prepare('SELECT * FROM sync_runs WHERE id = ? AND user_id = ?')
+          .get(id, userId) as RunRow | undefined)
+      : (sqlite.prepare('SELECT * FROM sync_runs WHERE id = ?').get(id) as RunRow | undefined);
     return row ? rowToRun(row) : null;
   };
 
   // ---------- repo cache ----------
 
   const saveRepoCache = (profileId: string, repos: RemoteRepo[]): void => {
-    // Preserve previously cached branch/tag refs when a shallow list refresh omits them.
     const existing = getRepoCache(profileId);
     const prevBySlug = new Map<string, RemoteRepo>();
     for (const r of existing?.repos ?? []) {
@@ -810,10 +1335,10 @@ export function createDb(dataDir?: string): Db {
 
   // ---------- app settings ----------
 
-  const getSetting = <T>(key: string): T | null => {
+  const getSetting = <T>(key: string, userId = DEFAULT_USER_ID): T | null => {
     const row = sqlite
-      .prepare('SELECT value_json, encrypted FROM app_settings WHERE key = ?')
-      .get(key) as { value_json: string; encrypted: number } | undefined;
+      .prepare('SELECT value_json, encrypted FROM app_settings WHERE user_id = ? AND key = ?')
+      .get(userId, key) as { value_json: string; encrypted: number } | undefined;
     if (!row) return null;
     try {
       if (row.encrypted) {
@@ -825,24 +1350,30 @@ export function createDb(dataDir?: string): Db {
     }
   };
 
-  const setSetting = <T>(key: string, value: T, encrypted = false): void => {
+  const setSetting = <T>(
+    key: string,
+    value: T,
+    encrypted = false,
+    userId = DEFAULT_USER_ID
+  ): void => {
     const serialized = encrypted ? encryptJson(value, keyDir) : JSON.stringify(value);
     sqlite
       .prepare(
-        `INSERT INTO app_settings (key, value_json, encrypted, updated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT (key) DO UPDATE SET
+        `INSERT INTO app_settings (user_id, key, value_json, encrypted, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (user_id, key) DO UPDATE SET
            value_json = excluded.value_json,
            encrypted = excluded.encrypted,
            updated_at = excluded.updated_at`
       )
-      .run(key, serialized, encrypted ? 1 : 0, now());
+      .run(userId, key, serialized, encrypted ? 1 : 0, now());
   };
 
   // ---------- notification log & drift state ----------
 
   interface NotifRow {
     id: string;
+    user_id: string;
     channel: string;
     kind: string;
     repo_slug: string | null;
@@ -853,14 +1384,18 @@ export function createDb(dataDir?: string): Db {
     created_at: string;
   }
 
-  const insertNotification = (record: NotificationRecord): NotificationRecord => {
+  const insertNotification = (
+    record: NotificationRecord,
+    userId = DEFAULT_USER_ID
+  ): NotificationRecord => {
     sqlite
       .prepare(
-        `INSERT INTO notification_log (id, channel, kind, repo_slug, fingerprint, message, status, error, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO notification_log (id, user_id, channel, kind, repo_slug, fingerprint, message, status, error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         record.id,
+        userId,
         record.channel,
         record.kind,
         record.repoSlug ?? null,
@@ -873,10 +1408,10 @@ export function createDb(dataDir?: string): Db {
     return record;
   };
 
-  const listNotifications = (limit = 50): NotificationRecord[] => {
+  const listNotifications = (limit = 50, userId = DEFAULT_USER_ID): NotificationRecord[] => {
     const rows = sqlite
-      .prepare('SELECT * FROM notification_log ORDER BY created_at DESC LIMIT ?')
-      .all(Math.max(1, limit)) as unknown as NotifRow[];
+      .prepare('SELECT * FROM notification_log WHERE user_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(userId, Math.max(1, limit)) as unknown as NotifRow[];
     return rows.map((r) => ({
       id: r.id,
       channel: 'telegram',
@@ -890,10 +1425,12 @@ export function createDb(dataDir?: string): Db {
     }));
   };
 
-  const getDriftState = (repoSlug: string) => {
+  const getDriftState = (repoSlug: string, userId = DEFAULT_USER_ID) => {
     const row = sqlite
-      .prepare('SELECT repo_slug, fingerprint, last_alerted_at, resolved_at FROM drift_state WHERE repo_slug = ?')
-      .get(repoSlug.toLowerCase()) as
+      .prepare(
+        'SELECT repo_slug, fingerprint, last_alerted_at, resolved_at FROM drift_state WHERE user_id = ? AND repo_slug = ?'
+      )
+      .get(userId, repoSlug.toLowerCase()) as
       | { repo_slug: string; fingerprint: string; last_alerted_at: string; resolved_at: string | null }
       | undefined;
     if (!row) return null;
@@ -905,10 +1442,16 @@ export function createDb(dataDir?: string): Db {
     };
   };
 
-  const listActiveDriftStates = () => {
+  const listActiveDriftStates = (userId = DEFAULT_USER_ID) => {
     const rows = sqlite
-      .prepare('SELECT repo_slug, fingerprint, last_alerted_at FROM drift_state WHERE resolved_at IS NULL')
-      .all() as unknown as Array<{ repo_slug: string; fingerprint: string; last_alerted_at: string }>;
+      .prepare(
+        'SELECT repo_slug, fingerprint, last_alerted_at FROM drift_state WHERE user_id = ? AND resolved_at IS NULL'
+      )
+      .all(userId) as unknown as Array<{
+      repo_slug: string;
+      fingerprint: string;
+      last_alerted_at: string;
+    }>;
     return rows.map((r) => ({
       repoSlug: r.repo_slug,
       fingerprint: r.fingerprint,
@@ -916,26 +1459,51 @@ export function createDb(dataDir?: string): Db {
     }));
   };
 
-  const upsertDriftState = (repoSlug: string, fingerprint: string, lastAlertedAt: string): void => {
+  const upsertDriftState = (
+    repoSlug: string,
+    fingerprint: string,
+    lastAlertedAt: string,
+    userId = DEFAULT_USER_ID
+  ): void => {
     sqlite
       .prepare(
-        `INSERT INTO drift_state (repo_slug, fingerprint, last_alerted_at, resolved_at)
-         VALUES (?, ?, ?, NULL)
-         ON CONFLICT (repo_slug) DO UPDATE SET
+        `INSERT INTO drift_state (user_id, repo_slug, fingerprint, last_alerted_at, resolved_at)
+         VALUES (?, ?, ?, ?, NULL)
+         ON CONFLICT (user_id, repo_slug) DO UPDATE SET
            fingerprint = excluded.fingerprint,
            last_alerted_at = excluded.last_alerted_at,
            resolved_at = NULL`
       )
-      .run(repoSlug.toLowerCase(), fingerprint, lastAlertedAt);
+      .run(userId, repoSlug.toLowerCase(), fingerprint, lastAlertedAt);
   };
 
-  const markDriftResolved = (repoSlug: string, resolvedAt: string): void => {
+  const markDriftResolved = (
+    repoSlug: string,
+    resolvedAt: string,
+    userId = DEFAULT_USER_ID
+  ): void => {
     sqlite
-      .prepare('UPDATE drift_state SET resolved_at = ? WHERE repo_slug = ?')
-      .run(resolvedAt, repoSlug.toLowerCase());
+      .prepare('UPDATE drift_state SET resolved_at = ? WHERE user_id = ? AND repo_slug = ?')
+      .run(resolvedAt, userId, repoSlug.toLowerCase());
   };
 
   return {
+    upsertUser,
+    getUserById,
+    getUserByDid,
+    listUsers,
+    countUsers,
+    claimLegacyOwnerData,
+    createUserSession,
+    getUserBySessionId,
+    deleteUserSession,
+    pruneExpiredSessions,
+    getOAuthState,
+    setOAuthState,
+    deleteOAuthState,
+    getOAuthSession,
+    setOAuthSession,
+    deleteOAuthSession,
     listProfiles,
     getProfile,
     getProfileWithCredentials,
@@ -944,6 +1512,7 @@ export function createDb(dataDir?: string): Db {
     deleteProfile,
     listSyncRules,
     getSyncRule,
+    getSyncRuleUserId,
     upsertSyncRule,
     deleteSyncRule,
     updateSyncRuleRunState,
