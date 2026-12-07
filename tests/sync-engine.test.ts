@@ -566,5 +566,34 @@ describe('sync-engine end-to-end with real git repositories', () => {
     expect(diagnoseGitError('Permission denied (publickey).')).toContain('SSH');
     expect(diagnoseGitError('! [rejected] main -> main (non-fast-forward)')).toContain('force-push');
     expect(diagnoseGitError('fatal: Authentication failed for https://...')).toContain('Authentication');
+    expect(diagnoseGitError('error: RPC failed; HTTP 413 curl 22 The requested URL returned error: 413')).toContain('SSH');
+  });
+
+  it('marks orphaned running sync runs as interrupted on startup', () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'gitsync-interrupted-'));
+    tempDirs.push(tmp);
+    const db = createDb(tmp);
+    db.insertSyncRun({
+      id: 'orphan-1',
+      ruleId: 'r1',
+      repoSlug: 'big-repo',
+      profileAId: 'a',
+      profileBId: 'b',
+      direction: 'a_to_b',
+      branchScope: 'all',
+      dryRun: false,
+      trigger: 'scheduler',
+      status: 'running',
+      summary: 'Starting sync…',
+      changes: [],
+      logs: [],
+      startedAt: '2026-12-07T17:00:00.000Z',
+    });
+    expect(db.markInterruptedRuns()).toBe(1);
+    const updated = db.getSyncRun('orphan-1');
+    expect(updated?.status).toBe('error');
+    expect(updated?.summary).toContain('Interrupted');
+    expect(updated?.finishedAt).toBeDefined();
+    db.close();
   });
 });

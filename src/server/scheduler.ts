@@ -59,6 +59,7 @@ export function listUpcomingRuns(db: GitSyncDb, nowMs = Date.now()): UpcomingRun
 
 export class SyncScheduler {
   private timer: NodeJS.Timeout | null = null;
+  private tickRunning = false;
   private driftCheckRunning = false;
   private readonly db: GitSyncDb;
   private readonly tickMs: number;
@@ -83,6 +84,16 @@ export class SyncScheduler {
   }
 
   async tick(): Promise<void> {
+    if (this.tickRunning) return;
+    this.tickRunning = true;
+    try {
+      await this.runTickBody();
+    } finally {
+      this.tickRunning = false;
+    }
+  }
+
+  private async runTickBody(): Promise<void> {
     const now = Date.now();
     const rules = this.db.listSyncRules();
 

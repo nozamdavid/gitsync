@@ -52,6 +52,9 @@ export function diagnoseGitError(stderr: string): string | null {
   if (s.includes('repository not found') || s.includes('404')) {
     return 'Repository not found on remote. Check repository permissions or enable Auto-create missing repo.';
   }
+  if (s.includes('http 413') || s.includes('error: 413') || s.includes('payload too large')) {
+    return 'Remote HTTPS proxy rejected the push size (HTTP 413 Payload Too Large). Switch this profile to SSH transport (Profiles → Edit) to push large repositories without HTTP size limits.';
+  }
   if (s.includes('429') || s.includes('rate limit')) {
     return 'Provider API rate limit reached. Wait a few minutes and retry.';
   }
@@ -302,9 +305,13 @@ export async function runSyncRule(
     syncEventBus.emit('sync', event);
   };
 
-  const log = (message: string) => {
+  const log = (message: string, updateSummary = false) => {
     const line = `[${new Date().toISOString().slice(11, 19)}] ${message}`;
     run.logs.push(line);
+    if (updateSummary && run.status === 'running') {
+      run.summary = message;
+    }
+    db.updateSyncRun(run);
     emit({
       type: 'log',
       runId: run.id,
@@ -503,7 +510,7 @@ export async function runSyncRule(
     if (repoA) {
       const fetchAuthRes = await providerA.getGitTransportAuth(profileA, credsA, repoA, 'fetch');
       credsA = persistCreds(profileA.id, credsA, fetchAuthRes.updatedCredentials);
-      log(`Fetching refs from ${profileA.name} (${repoA.fullName})…`);
+      log(`Fetching refs from ${profileA.name} (${repoA.fullName})…`, true);
       const refspecs = ['+refs/heads/*:refs/remotes/side_a/*'];
       if (rule.syncTags) refspecs.push('+refs/tags/*:refs/tags_a/*');
       const fetchA = await runGit(
@@ -523,7 +530,7 @@ export async function runSyncRule(
     if (repoB) {
       const fetchAuthRes = await providerB.getGitTransportAuth(profileB, credsB, repoB, 'fetch');
       credsB = persistCreds(profileB.id, credsB, fetchAuthRes.updatedCredentials);
-      log(`Fetching refs from ${profileB.name} (${repoB.fullName})…`);
+      log(`Fetching refs from ${profileB.name} (${repoB.fullName})…`, true);
       const refspecs = ['+refs/heads/*:refs/remotes/side_b/*'];
       if (rule.syncTags) refspecs.push('+refs/tags/*:refs/tags_b/*');
       const fetchB = await runGit(
@@ -894,7 +901,7 @@ export async function runSyncRule(
       );
       const nextCreds = persistCreds(targetProfile.id, targetCreds, pushAuthRes.updatedCredentials);
 
-      log(`Pushing ${pushes.length} ref(s) to ${targetProfile.name} (${targetRepo.fullName})…`);
+      log(`Pushing ${pushes.length} ref(s) to ${targetProfile.name} (${targetRepo.fullName})…`, true);
       const pushRes = await runGit(
         repoDir,
         ['push', pushAuthRes.auth.remoteUrl, ...pushes.map((p) => p.refspec)],

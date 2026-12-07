@@ -54,6 +54,10 @@ const isMain =
 
 if (isMain) {
   const db = createDb();
+  const interrupted = db.markInterruptedRuns();
+  if (interrupted > 0) {
+    console.log(`Marked ${interrupted} interrupted sync run(s) from previous session as error.`);
+  }
   const app = createApp(db);
   const scheduler = new SyncScheduler(db);
   scheduler.start();

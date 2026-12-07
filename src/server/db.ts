@@ -148,6 +148,7 @@ export interface Db {
 
   insertSyncRun(run: SyncRun): SyncRun;
   updateSyncRun(run: SyncRun): void;
+  markInterruptedRuns(): number;
   listSyncRuns(limit?: number, repoSlug?: string): SyncRun[];
   getSyncRun(id: string): SyncRun | null;
 
@@ -666,6 +667,20 @@ export function createDb(dataDir?: string): Db {
       );
   };
 
+  const markInterruptedRuns = (): number => {
+    const timestamp = now();
+    const res = sqlite
+      .prepare(
+        `UPDATE sync_runs
+         SET status = 'error',
+             summary = 'Interrupted by server restart',
+             finished_at = ?
+         WHERE status = 'running'`
+      )
+      .run(timestamp);
+    return Number(res.changes ?? 0);
+  };
+
   const listSyncRuns = (limit = 50, repoSlug?: string): SyncRun[] => {
     const effectiveLimit = Math.max(1, limit);
     const rows = repoSlug
@@ -848,6 +863,7 @@ export function createDb(dataDir?: string): Db {
     updateSyncRuleRunState,
     insertSyncRun,
     updateSyncRun,
+    markInterruptedRuns,
     listSyncRuns,
     getSyncRun,
     saveRepoCache,
