@@ -363,30 +363,12 @@ function getUnsyncedProfiles(
     }
   }
 
-  // 3. If shared branches diverged with no strict majority (e.g. 2 servers disagree):
-  //    prefer marking the older-updated side if timestamps clearly differ (>60s), else both.
+  // 3. If shared branches diverged with no one-way rule and no strict majority
+  //    (e.g. 2 servers have different SHAs), mark both sides rather than guessing from timestamps.
   if (divergedBranches.length > 0 && result.size === 0) {
-    const withTimes = presentIds
-      .map((pid) => ({
-        pid,
-        ms: row.presence[pid]?.updatedAt ? Date.parse(row.presence[pid]!.updatedAt!) : NaN,
-      }))
-      .filter((x) => Number.isFinite(x.ms));
-
     const branchLabel = divergedBranches.slice(0, 2).join(', ');
-    if (withTimes.length === presentIds.length) {
-      const newestMs = Math.max(...withTimes.map((x) => x.ms));
-      const older = withTimes.filter((x) => newestMs - x.ms > 60_000);
-      if (older.length > 0 && older.length < presentIds.length) {
-        for (const o of older) {
-          result.set(o.pid, `Behind on ${branchLabel}`);
-        }
-        return result;
-      }
-    }
-
     for (const pid of presentIds) {
-      result.set(pid, `Diverged on ${branchLabel}`);
+      result.set(pid, `Diverged on ${branchLabel} (open or Dry Run to check ancestry)`);
     }
   }
 

@@ -1228,7 +1228,7 @@ async function buildListedRepo(input: BuildRepoInput): Promise<RemoteRepo> {
     },
   };
 
-  if (createdAt) repo.updatedAt = createdAt;
+  // Note: manifest.createdAt is repo creation time, not last push time; leave updatedAt unset.
   if (includeRefs) {
     repo.branches = refs.branches;
     repo.tags = refs.tags;
@@ -1506,7 +1506,6 @@ async function createRepo(
     cloneUrlHttps: cloneUrlHttpsFor(knotUrl, repoDid),
     cloneUrlSsh: cloneUrlSshFor(owner, slug),
     webUrl: webUrlFor(owner, slug),
-    updatedAt: createdAt,
     branches: [],
     tags: [],
     meta: {
