@@ -158,7 +158,57 @@ describe('buildComparison', () => {
     expect(row).toBeDefined();
     expect(row?.presentCount).toBe(3);
     expect(row?.diffStatus).toBe('synced');
+    expect(row?.hasMissing).toBe(false);
+    expect(row?.hasDiverged).toBe(false);
     expect(row?.presence[tngl.id]?.name).toBe('my-tool-mirror');
     expect(res.summary.enabledRules).toBe(1);
+  });
+
+  it('flags BOTH hasDiverged and hasMissing when a repo differs across 2 profiles and is missing on a 3rd', () => {
+    const gh = makeProfile({ id: 'p-gh', name: 'GitHub', provider: 'github' });
+    const tngl = makeProfile({ id: 'p-tngl', name: 'Tangled', provider: 'tangled' });
+    const cb = makeProfile({ id: 'p-cb', name: 'Codeberg', provider: 'gitea' });
+
+    const res = buildComparison({
+      profiles: [gh, tngl, cb],
+      reposByProfile: new Map([
+        [
+          gh.id,
+          [
+            makeRepo({
+              profileId: gh.id,
+              provider: 'github',
+              name: 'gitsync',
+              branches: [
+                { name: 'main', sha: 'aaaa111' },
+                { name: 'feat/tg', sha: 'cccc333' },
+              ],
+            }),
+          ],
+        ],
+        [
+          tngl.id,
+          [
+            makeRepo({
+              profileId: tngl.id,
+              provider: 'tangled',
+              name: 'gitsync',
+              branches: [{ name: 'main', sha: 'bbbb222' }],
+            }),
+          ],
+        ],
+        [cb.id, []],
+      ]),
+      rules: [],
+    });
+
+    expect(res.summary.diverged).toBe(1);
+    expect(res.summary.missingSome).toBe(1);
+    const row = res.rows[0];
+    expect(row.hasDiverged).toBe(true);
+    expect(row.hasMissing).toBe(true);
+    expect(row.divergedBranchCount).toBe(2);
+    expect(row.missingProfileIds).toEqual([cb.id]);
+    expect(row.diffStatus).toBe('diverged');
   });
 });

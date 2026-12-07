@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Profile, ProfileCredentials, RemoteRepo } from '../src/shared/types.js';
 import { createDb } from '../src/server/db.js';
 import type { CreateRepoOptions, GitProvider } from '../src/server/providers/types.js';
-import { runGit, runSyncRule } from '../src/server/sync-engine.js';
+import { diagnoseGitError, runGit, runSyncRule } from '../src/server/sync-engine.js';
 
 async function gitOk(cwd: string, args: string[]): Promise<string> {
   const res = await runGit(cwd, args);
@@ -395,5 +395,176 @@ describe('sync-engine end-to-end with real git repositories', () => {
     expect(reposMap.get(profB.id)).toHaveLength(0);
 
     db.close();
+  });
+
+  it('prunes deleted branches on one-way sync while protecting default branch, and detects Git LFS pointers', async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'gitsync-prune-'));
+    tempDirs.push(tmp);
+
+    const db = createDb(path.join(tmp, 'data'));
+    const profA = db.createProfile({ name: 'GitHub', provider: 'github', username: 'alice' }, { token: 'a' });
+    const profB = db.createProfile({ name: 'Tangled', provider: 'tangled', username: 'alice.tngl.sh' }, { token: 'b' });
+
+    const bareA = await initBareRemote(tmp, 'A-prune');
+    const bareB = await initBareRemote(tmp, 'B-prune');
+
+    // Create repo with .gitattributes containing LFS + main + stale branch
+    const work = await makeLocalWorkingRepo(tmp, 'workPrune');
+    const mainSha = await commitFile(work, '.gitattributes', '*.bin filter=lfs diff=lfs merge=lfs -text\n', 'add lfs attrs');
+    await gitOk(work, ['remote', 'add', 'a', bareA]);
+    await gitOk(work, ['remote', 'add', 'b', bareB]);
+    await gitOk(work, ['push', 'a', 'main']);
+    await gitOk(work, ['push', 'b', 'main']);
+
+    await gitOk(work, ['checkout', '-b', 'stale-branch']);
+    await commitFile(work, 'old.txt', 'old\n', 'stale commit');
+    // Push stale-branch ONLY to B (simulating it was deleted on A)
+    await gitOk(work, ['push', 'b', 'stale-branch']);
+
+    const reposMap = new Map<string, RemoteRepo[]>([
+      [
+        profA.id,
+        [
+          {
+            remoteId: 'a',
+            profileId: profA.id,
+            provider: 'github',
+            name: 'prune-demo',
+            fullName: 'alice/prune-demo',
+            description: '',
+            isPrivate: false,
+            isFork: false,
+            isArchived: false,
+            defaultBranch: 'main',
+            cloneUrlHttps: bareA,
+            cloneUrlSsh: bareA,
+            webUrl: `file://${bareA}`,
+          },
+        ],
+      ],
+      [
+        profB.id,
+        [
+          {
+            remoteId: 'b',
+            profileId: profB.id,
+            provider: 'tangled',
+            name: 'prune-demo',
+            fullName: 'alice.tngl.sh/prune-demo',
+            description: '',
+            isPrivate: false,
+            isFork: false,
+            isArchived: false,
+            defaultBranch: 'main',
+            cloneUrlHttps: bareB,
+            cloneUrlSsh: bareB,
+            webUrl: `file://${bareB}`,
+          },
+        ],
+      ],
+    ]);
+
+    const providerA = makeLocalProvider(tmp, reposMap, true);
+    const providerB = makeLocalProvider(tmp, reposMap, false);
+    const resolveProvider = (type: Profile['provider']) => (type === 'github' ? providerA : providerB);
+
+    const rule = db.upsertSyncRule({
+      repoSlug: 'prune-demo',
+      profileAId: profA.id,
+      profileBId: profB.id,
+      enabled: true,
+      direction: 'a_to_b',
+      branchScope: 'all',
+      pruneDeletedBranches: true,
+    });
+
+    const run = await runSyncRule({ db, dataDir: path.join(tmp, 'data'), resolveProvider }, rule.id);
+    expect(run.status).toBe('success');
+    expect(run.changes.some((c) => c.ref === 'refs/heads/stale-branch' && c.action === 'deleted')).toBe(true);
+    expect(run.logs.some((l) => l.includes('Git LFS'))).toBe(true);
+    expect(await listRemoteBranches(bareB)).toEqual({ main: mainSha });
+
+    db.close();
+  });
+
+  it('handles empty source repository cleanly without failing', async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'gitsync-empty-'));
+    tempDirs.push(tmp);
+
+    const db = createDb(path.join(tmp, 'data'));
+    const profA = db.createProfile({ name: 'GitHub', provider: 'github', username: 'alice' }, { token: 'a' });
+    const profB = db.createProfile({ name: 'Tangled', provider: 'tangled', username: 'alice.tngl.sh' }, { token: 'b' });
+
+    const bareA = await initBareRemote(tmp, 'A-empty');
+    const bareB = await initBareRemote(tmp, 'B-empty');
+
+    const reposMap = new Map<string, RemoteRepo[]>([
+      [
+        profA.id,
+        [
+          {
+            remoteId: 'a',
+            profileId: profA.id,
+            provider: 'github',
+            name: 'empty-repo',
+            fullName: 'alice/empty-repo',
+            description: '',
+            isPrivate: false,
+            isFork: false,
+            isArchived: false,
+            defaultBranch: 'main',
+            cloneUrlHttps: bareA,
+            cloneUrlSsh: bareA,
+            webUrl: `file://${bareA}`,
+          },
+        ],
+      ],
+      [
+        profB.id,
+        [
+          {
+            remoteId: 'b',
+            profileId: profB.id,
+            provider: 'tangled',
+            name: 'empty-repo',
+            fullName: 'alice.tngl.sh/empty-repo',
+            description: '',
+            isPrivate: false,
+            isFork: false,
+            isArchived: false,
+            defaultBranch: 'main',
+            cloneUrlHttps: bareB,
+            cloneUrlSsh: bareB,
+            webUrl: `file://${bareB}`,
+          },
+        ],
+      ],
+    ]);
+
+    const providerA = makeLocalProvider(tmp, reposMap, true);
+    const providerB = makeLocalProvider(tmp, reposMap, false);
+    const resolveProvider = (type: Profile['provider']) => (type === 'github' ? providerA : providerB);
+
+    const rule = db.upsertSyncRule({
+      repoSlug: 'empty-repo',
+      profileAId: profA.id,
+      profileBId: profB.id,
+      enabled: true,
+      direction: 'a_to_b',
+      branchScope: 'all',
+    });
+
+    const run = await runSyncRule({ db, dataDir: path.join(tmp, 'data'), resolveProvider }, rule.id);
+    expect(run.status).toBe('success');
+    expect(run.summary).toContain('empty');
+
+    db.close();
+  });
+
+  it('classifies common git errors into actionable hints', () => {
+    expect(diagnoseGitError('remote: error: GH006: Protected branch update failed')).toContain('protected');
+    expect(diagnoseGitError('Permission denied (publickey).')).toContain('SSH');
+    expect(diagnoseGitError('! [rejected] main -> main (non-fast-forward)')).toContain('force-push');
+    expect(diagnoseGitError('fatal: Authentication failed for https://...')).toContain('Authentication');
   });
 });
