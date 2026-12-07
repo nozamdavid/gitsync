@@ -106,10 +106,12 @@ function formatDuration(start: string, end?: string): string {
 
 function formatCountdown(nextRunAt: string, nowMs: number): string {
   const diffMs = Date.parse(nextRunAt) - nowMs;
-  if (diffMs <= 30_000) return 'due now';
+  if (diffMs <= 15_000) return 'due now';
   const totalSec = Math.round(diffMs / 1000);
   const mins = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
   if (mins < 1) return `in ${totalSec}s`;
+  if (mins < 2) return remSec > 0 ? `in 1m ${remSec}s` : 'in 1m';
   if (mins < 60) return `in ${mins}m`;
   const hrs = Math.floor(mins / 60);
   const remMins = mins % 60;
@@ -156,15 +158,23 @@ export function ActivityView({
   liveLogsByRun,
 }: ActivityViewProps) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [showAllUpcoming, setShowAllUpcoming] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'all' | SyncRunStatus>('all');
   const [triggerFilter, setTriggerFilter] = useState<'all' | SyncTrigger>('all');
   const [runningDrift, setRunningDrift] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 15_000);
+    const id = setInterval(() => setNowMs(Date.now()), 10_000);
     return () => clearInterval(id);
   }, []);
+
+  const imminentCutoffMs = 2 * 60_000;
+  const imminentUpcoming = upcoming.filter(
+    (item) => Date.parse(item.nextRunAt) - nowMs < imminentCutoffMs
+  );
+  const visibleUpcoming = showAllUpcoming ? upcoming : imminentUpcoming;
+  const hiddenUpcomingCount = Math.max(0, upcoming.length - imminentUpcoming.length);
 
   const profileMap = new Map(profiles.map((p) => [p.id, p]));
   const filtered = runs.filter((r) => {
@@ -246,13 +256,25 @@ export function ActivityView({
               <span
                 className="px-1.5 py-0.5 text-[11px] font-mono rounded-full tabular-nums"
                 style={{ background: 'var(--bg-muted)', color: 'var(--fg-secondary)' }}
+                title={`${imminentUpcoming.length} due in under 2m, ${upcoming.length} total scheduled`}
               >
-                {upcoming.length}
+                {showAllUpcoming ? upcoming.length : imminentUpcoming.length}
               </span>
             </div>
-            <span className="text-[11.5px]" style={{ color: 'var(--fg-muted)' }}>
-              Scheduler checks every 30s
-            </span>
+            <div className="flex items-center gap-2.5">
+              {hiddenUpcomingCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllUpcoming((v) => !v)}
+                  className="gs-btn gs-btn-ghost gs-btn-sm"
+                >
+                  {showAllUpcoming ? 'Show < 2m only' : `Show all (${upcoming.length})`}
+                </button>
+              )}
+              <span className="text-[11.5px]" style={{ color: 'var(--fg-muted)' }}>
+                Scheduler checks every 30s
+              </span>
+            </div>
           </div>
 
           {upcoming.length === 0 ? (
@@ -267,12 +289,36 @@ export function ActivityView({
               No scheduled runs queued yet. Set an auto-sync interval on any repository rule or
               enable periodic drift checks in <span className="font-medium">Alerts &amp; Settings</span>.
             </div>
+          ) : visibleUpcoming.length === 0 ? (
+            <div
+              className="rounded-lg border px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12.5px]"
+              style={{
+                borderColor: 'var(--border)',
+                background: 'var(--bg-subtle)',
+                color: 'var(--fg-secondary)',
+              }}
+            >
+              <span>
+                No runs in the next 2 minutes. Next up:{' '}
+                <span className="font-mono font-medium" style={{ color: 'var(--fg)' }}>
+                  {upcoming[0].label}
+                </span>{' '}
+                ({formatCountdown(upcoming[0].nextRunAt, nowMs)}).
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowAllUpcoming(true)}
+                className="gs-btn gs-btn-sm"
+              >
+                Show {hiddenUpcomingCount} more
+              </button>
+            </div>
           ) : (
             <div
               className="rounded-lg border overflow-hidden divide-y"
               style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
             >
-              {upcoming.map((item) => {
+              {visibleUpcoming.map((item) => {
                 const profA = item.profileAId ? profileMap.get(item.profileAId) : undefined;
                 const profB = item.profileBId ? profileMap.get(item.profileBId) : undefined;
                 const isRunning =
@@ -375,6 +421,23 @@ export function ActivityView({
                   </div>
                 );
               })}
+              {!showAllUpcoming && hiddenUpcomingCount > 0 && (
+                <div
+                  className="px-4 py-2 flex items-center justify-between text-[12px]"
+                  style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border)', color: 'var(--fg-muted)' }}
+                >
+                  <span>
+                    {hiddenUpcomingCount} later scheduled {hiddenUpcomingCount === 1 ? 'run' : 'runs'} hidden
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowAllUpcoming(true)}
+                    className="gs-btn gs-btn-ghost gs-btn-sm"
+                  >
+                    Show more
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </section>
