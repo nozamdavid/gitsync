@@ -38,6 +38,10 @@ export interface ProfileCredentials {
   refreshJwt?: string;
   pdsUrl?: string;
   did?: string;
+  /** Dynamic CLI session source (e.g. 'tg-cli' refreshes JWT via `tg auth token`) */
+  authSource?: 'tg-cli';
+  /** Account handle or DID passed to `tg --account` when authSource === 'tg-cli' */
+  tgAccount?: string;
 }
 
 export interface CreateProfileInput {
@@ -273,6 +277,21 @@ export interface GhCliStatus {
   authenticated: boolean;
   username?: string;
   host?: string;
+}
+
+export interface TgCliAccount {
+  did: string;
+  handle: string;
+  active: boolean;
+  method?: string;
+}
+
+export interface TgCliStatus {
+  available: boolean;
+  authenticated: boolean;
+  handle?: string;
+  did?: string;
+  accounts: TgCliAccount[];
 }
 
 export interface GitHubDeviceFlowStart {

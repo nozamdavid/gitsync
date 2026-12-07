@@ -20,13 +20,164 @@
  * the user's PDS via `com.atproto.server.getServiceAuth`.
  */
 
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import type {
   BranchRef,
   Profile,
   ProfileCredentials,
   RemoteRepo,
   TangledKnotInfo,
+  TgCliAccount,
+  TgCliStatus,
 } from '../../shared/types.js';
+
+const execFileAsync = promisify(execFile);
+
+function resolveTgBinary(): string {
+  const home = os.homedir();
+  const candidates = [
+    path.join(home, '.local', 'bin', 'tg'),
+    '/home/linuxbrew/.linuxbrew/bin/tg',
+    '/opt/homebrew/bin/tg',
+    '/usr/local/bin/tg',
+    path.join(home, 'go', 'bin', 'tg'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return 'tg';
+}
+
+async function execTg(args: string[]): Promise<string> {
+  const bin = resolveTgBinary();
+  const { stdout } = await execFileAsync(bin, args, {
+    timeout: 15_000,
+    env: {
+      ...process.env,
+      PATH: [
+        path.join(os.homedir(), '.local', 'bin'),
+        '/home/linuxbrew/.linuxbrew/bin',
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        process.env.PATH ?? '',
+      ]
+        .filter(Boolean)
+        .join(':'),
+    },
+  });
+  return stdout.trim();
+}
+
+async function fetchTgCliAccessToken(account?: string): Promise<string> {
+  const args = account ? ['--account', account, 'auth', 'token'] : ['auth', 'token'];
+  const token = await execTg(args);
+  if (!token) {
+    throw new Error('tg CLI returned an empty access token. Run `tg auth login` on the server.');
+  }
+  return token;
+}
+
+/** Detect whether the Tangled CLI (`tg`) is installed and signed in on this host. */
+export async function detectTgCli(): Promise<TgCliStatus> {
+  let accounts: TgCliAccount[] = [];
+  try {
+    const listOut = await execTg(['auth', 'list', '--json']);
+    if (listOut) {
+      const parsed = JSON.parse(listOut) as unknown;
+      if (Array.isArray(parsed)) {
+        accounts = parsed
+          .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+          .map((a) => ({
+            did: String(a.did ?? ''),
+            handle: String(a.handle ?? ''),
+            active: Boolean(a.active),
+            method: typeof a.method === 'string' ? a.method : undefined,
+          }))
+          .filter((a) => a.did.length > 0 || a.handle.length > 0);
+      }
+    }
+  } catch (err) {
+    const e = err as { code?: string | number };
+    if (e.code === 'ENOENT') {
+      return { available: false, authenticated: false, accounts: [] };
+    }
+  }
+
+  try {
+    const statusOut = await execTg(['auth', 'status', '--json']);
+    const parsed = JSON.parse(statusOut) as {
+      authenticated?: boolean;
+      did?: string;
+      handle?: string;
+    };
+    const active = accounts.find((a) => a.active) ?? accounts[0];
+    const authenticated = Boolean(parsed.authenticated || active);
+    return {
+      available: true,
+      authenticated,
+      handle: parsed.handle || active?.handle,
+      did: parsed.did || active?.did,
+      accounts,
+    };
+  } catch (err) {
+    const e = err as { code?: string | number };
+    if (e.code === 'ENOENT') {
+      return { available: false, authenticated: false, accounts: [] };
+    }
+    const active = accounts.find((a) => a.active) ?? accounts[0];
+    return {
+      available: true,
+      authenticated: Boolean(active),
+      handle: active?.handle,
+      did: active?.did,
+      accounts,
+    };
+  }
+}
+
+/** Import an active or selected account session from the local `tg` CLI. */
+export async function getTgCliSession(account?: string): Promise<{
+  accessJwt: string;
+  did: string;
+  handle: string;
+  pdsUrl: string;
+  avatarUrl?: string;
+}> {
+  const status = await detectTgCli();
+  if (!status.available) {
+    throw new Error('tg CLI is not installed on this server. Install it from https://tgcli.wisp.place/.');
+  }
+  const chosen = account
+    ? status.accounts.find((a) => a.did === account || a.handle === account)
+    : status.accounts.find((a) => a.active) ?? status.accounts[0];
+
+  const targetAccount = account || chosen?.did || status.did || status.handle;
+  if (!targetAccount) {
+    throw new Error('tg CLI is not logged in. Run `tg auth login` on the server first.');
+  }
+
+  const accessJwt = await fetchTgCliAccessToken(targetAccount);
+  const identity = await resolveIdentity(
+    {
+      username: chosen?.handle || status.handle || targetAccount,
+      did: chosen?.did || status.did,
+      readOnly: false,
+    },
+    {}
+  );
+  const avatarUrl = await lookupAvatarUrl(identity.pdsUrl, identity.did);
+  return {
+    accessJwt,
+    did: identity.did,
+    handle: chosen?.handle || identity.handle || status.handle || identity.did,
+    pdsUrl: identity.pdsUrl,
+    avatarUrl,
+  };
+}
 import type {
   CreateRepoOptions,
   GitProvider,
@@ -807,6 +958,23 @@ async function ensureSession(
     };
   }
 
+  if (credentials.authSource === 'tg-cli') {
+    const freshJwt = await fetchTgCliAccessToken(credentials.tgAccount || identity.did);
+    return {
+      accessJwt: freshJwt,
+      refreshJwt: undefined,
+      pdsUrl: identity.pdsUrl,
+      did: identity.did,
+      handle: identity.handle || undefined,
+      updatedCredentials: {
+        ...identityPatch,
+        accessJwt: freshJwt,
+        pdsUrl: identity.pdsUrl,
+        did: identity.did,
+      },
+    };
+  }
+
   if (cachedRefreshJwt) {
     try {
       const refreshed = await refreshAtSession(identity.pdsUrl, cachedRefreshJwt);
@@ -1413,6 +1581,36 @@ async function verifyAuth(
   }
 
   const identityPatch = identityCredentialPatch(credentials, identity);
+
+  // Dynamic tg CLI session verification: pull a fresh access token from local `tg`.
+  if (credentials.authSource === 'tg-cli' && !profile.readOnly) {
+    try {
+      const freshJwt = await fetchTgCliAccessToken(credentials.tgAccount || identity.did);
+      const describe = await describeRepo(identity.pdsUrl, identity.did);
+      const avatarUrl = await lookupAvatarUrl(identity.pdsUrl, identity.did);
+      return {
+        valid: true,
+        username: asString(describe.handle) || identity.handle || rawInput,
+        did: identity.did,
+        avatarUrl,
+        pdsUrl: identity.pdsUrl,
+        updatedCredentials: {
+          ...identityPatch,
+          accessJwt: freshJwt,
+          pdsUrl: identity.pdsUrl,
+          did: identity.did,
+        },
+      };
+    } catch (err) {
+      return {
+        valid: false,
+        username: identity.handle || rawInput,
+        did: identity.did,
+        pdsUrl: identity.pdsUrl,
+        error: errorMessage(err),
+      };
+    }
+  }
 
   // Public / read-only verification: the account just has to exist on its PDS.
   if (profile.readOnly || !credentials.token) {

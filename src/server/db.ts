@@ -276,8 +276,10 @@ export function createDb(dataDir?: string): Db {
   const createProfile = (input: CreateProfileInput, credentials: ProfileCredentials): Profile => {
     const timestamp = now();
     const id = randomUUID();
-    // hasCredentials reflects whether a usable token is stored.
-    const hasCreds = Boolean(credentials.token || credentials.accessJwt);
+    // hasCredentials reflects whether a usable token or CLI session source is stored.
+    const hasCreds = Boolean(
+      credentials.token || credentials.accessJwt || credentials.authSource === 'tg-cli'
+    );
     const encrypted = hasCreds ? encryptJson(credentials, keyDir) : null;
     sqlite
       .prepare(
@@ -351,7 +353,9 @@ export function createDb(dataDir?: string): Db {
           delete credentials[key];
         }
       }
-      const hasCreds = Boolean(credentials.token || credentials.accessJwt);
+      const hasCreds = Boolean(
+        credentials.token || credentials.accessJwt || credentials.authSource === 'tg-cli'
+      );
       push('encrypted_credentials', hasCreds ? encryptJson(credentials, keyDir) : null);
     }
 

@@ -27,12 +27,13 @@ Keep two or more Git server profiles — such as **GitHub**, **Tangled.org**, **
 4. **Read-Only Public**: Inspect and diff public repositories using just a username.
 
 ### Tangled.org (ATProto + Knots)
-1. **ATProto Handle + App Password (Full Sync)**:
+1. **1-Click `tg` CLI Import** ([tgcli.wisp.place](https://tgcli.wisp.place/)): Automatically detects if `tg` is signed in on the host where GitSync runs (supporting both OAuth and app-password `tg` logins, refreshing short-lived access JWTs on demand via `tg auth token`).
+2. **ATProto Handle + App Password (Full Sync)**:
    - Resolves your handle (`you.bsky.social`, `you.tngl.sh`, or custom domain) to your DID and Personal Data Server (PDS).
    - Lists repositories via `org.tangled.repo.declaration` (plus legacy `sh.tangled.repo` fallback), resolves each repository's Knot server, and reads `org.tangled.repo.manifest` and `org.tangled.git.refs`.
    - Creates missing repos on your chosen Knot (`org.tangled.repo.createRepo` + `org.tangled.repo.declaration`) and updates default branches via `org.tangled.git.setDefaultBranch`.
    - Pushes over **HTTPS automatically** using short-lived ATProto Service-Auth JWTs (`org.tangled.git.receivePack`), **or over SSH** with a built-in `org.tangled.key.sshKey` manager to register local `~/.ssh/*.pub` keys in one click.
-2. **Read-Only Public Handle**: Inspect any public Tangled profile and compare its repos/branches without credentials.
+3. **Read-Only Public Handle**: Inspect any public Tangled profile and compare its repos/branches without credentials.
 
 ### Forgejo / Gitea / Codeberg & GitLab
 - Connect `codeberg.org`, `gitlab.com`, or any self-hosted instance via API token (HTTPS or SSH) or read-only username.

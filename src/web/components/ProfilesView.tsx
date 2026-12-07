@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, GitCompareArrows, Plus, Server, X } from 'lucide-react';
-import type { GhCliStatus, Profile, ProviderType } from '../../shared/types';
+import type { GhCliStatus, Profile, ProviderType, TgCliStatus } from '../../shared/types';
 import { api, type LocalSshKeyInfo } from '../lib/api';
 import { ProviderIcon } from './ProviderIcon';
 import { Chip, errorMessage } from './profiles/ui';
@@ -40,6 +40,9 @@ export function ProfilesView({
   const [ghStatus, setGhStatus] = useState<GhCliStatus | null>(null);
   const [ghDetecting, setGhDetecting] = useState(true);
   const [ghDetectError, setGhDetectError] = useState<string | null>(null);
+  const [tgStatus, setTgStatus] = useState<TgCliStatus | null>(null);
+  const [tgDetecting, setTgDetecting] = useState(true);
+  const [tgDetectError, setTgDetectError] = useState<string | null>(null);
   const [banner, setBanner] = useState<Banner | null>(null);
 
   useEffect(() => {
@@ -68,6 +71,18 @@ export function ProfilesView({
         if (!cancelled) setGhDetectError(errorMessage(err));
       } finally {
         if (!cancelled) setGhDetecting(false);
+      }
+    })();
+
+    void (async () => {
+      setTgDetecting(true);
+      try {
+        const status = await api.detectTgCli();
+        if (!cancelled) setTgStatus(status);
+      } catch (err) {
+        if (!cancelled) setTgDetectError(errorMessage(err));
+      } finally {
+        if (!cancelled) setTgDetecting(false);
       }
     })();
 
@@ -221,7 +236,13 @@ export function ProfilesView({
                 />
               )}
               {provider === 'tangled' && (
-                <TangledConnectForm localKeys={localKeys} onConnected={handleConnected} />
+                <TangledConnectForm
+                  tgStatus={tgStatus}
+                  tgDetecting={tgDetecting}
+                  tgDetectError={tgDetectError}
+                  localKeys={localKeys}
+                  onConnected={handleConnected}
+                />
               )}
               {(provider === 'gitea' || provider === 'gitlab') && (
                 <GenericGitConnectForm

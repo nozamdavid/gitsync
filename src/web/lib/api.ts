@@ -17,6 +17,7 @@ import type {
   TelegramConfig,
   TelegramConfigInput,
   TelegramDetectedChat,
+  TgCliStatus,
   UpdateProfileInput,
   UpsertSyncRuleInput,
   WebhookConfig,
@@ -109,6 +110,18 @@ export const api = {
     }),
 
   // Tangled helpers
+  detectTgCli: () => request<TgCliStatus>('/api/auth/tangled/tg-cli'),
+  importTgCli: (input?: {
+    account?: string;
+    name?: string;
+    knotUrl?: string;
+    transport?: 'https' | 'ssh';
+    sshKeyPath?: string;
+  }) =>
+    request<{ profile: Profile }>('/api/auth/tangled/tg-cli/import', {
+      method: 'POST',
+      body: JSON.stringify(input ?? {}),
+    }),
   probeTangledKnot: (knotUrl: string) =>
     request<TangledKnotInfo>('/api/auth/tangled/probe-knot', {
       method: 'POST',
