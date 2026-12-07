@@ -1,0 +1,89 @@
+import { Hono } from 'hono';
+import { streamSSE } from 'hono/streaming';
+import type { SyncEvent, SyncRun } from '../../shared/types.js';
+import type { Db } from '../db.js';
+import { runSyncRule, syncEventBus } from '../sync-engine.js';
+
+export function createSyncRouter(db: Db): Hono {
+  const app = new Hono();
+
+  app.post('/sync/rules/:id', async (c) => {
+    const id = c.req.param('id');
+    const body = (await c.req.json().catch(() => ({}))) as { dryRun?: boolean };
+    const rule = db.getSyncRule(id);
+    if (!rule) {
+      return c.json({ error: 'Sync rule not found.' }, 404);
+    }
+
+    try {
+      const run = await runSyncRule({ db }, id, { dryRun: Boolean(body.dryRun) });
+      return c.json({ run });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Failed to run sync.' },
+        409
+      );
+    }
+  });
+
+  app.post('/sync/all', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { dryRun?: boolean };
+    const dryRun = Boolean(body.dryRun);
+    const enabledRules = db.listSyncRules().filter((r) => r.enabled);
+    const runs: SyncRun[] = [];
+
+    for (const rule of enabledRules) {
+      try {
+        const run = await runSyncRule({ db }, rule.id, { dryRun });
+        runs.push(run);
+      } catch {
+        // Already running or error persisted on run
+      }
+    }
+
+    return c.json({ runs, count: runs.length });
+  });
+
+  app.get('/sync/runs', (c) => {
+    const limit = Math.min(200, Math.max(1, Number(c.req.query('limit') ?? 50) || 50));
+    const repoSlug = c.req.query('repoSlug')?.trim() || undefined;
+    return c.json({ runs: db.listSyncRuns(limit, repoSlug) });
+  });
+
+  app.get('/sync/runs/:id', (c) => {
+    const run = db.getSyncRun(c.req.param('id'));
+    if (!run) {
+      return c.json({ error: 'Sync run not found.' }, 404);
+    }
+    return c.json({ run });
+  });
+
+  app.get('/sync/events', (c) => {
+    return streamSSE(c, async (stream) => {
+      const onEvent = (event: SyncEvent) => {
+        void stream.writeSSE({
+          event: event.type,
+          data: JSON.stringify(event),
+        });
+      };
+
+      syncEventBus.on('sync', onEvent);
+
+      // Keepalive heartbeat every 20s
+      const heartbeat = setInterval(() => {
+        void stream.writeSSE({ event: 'ping', data: '{}' });
+      }, 20_000);
+
+      stream.onAbort(() => {
+        clearInterval(heartbeat);
+        syncEventBus.off('sync', onEvent);
+      });
+
+      await new Promise<void>((resolve) => {
+        stream.onAbort(() => resolve());
+      });
+    });
+  });
+
+  return app;
+}
