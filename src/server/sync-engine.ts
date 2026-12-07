@@ -14,6 +14,7 @@ import type {
   SyncRule,
   SyncRun,
   SyncRunStatus,
+  SyncTrigger,
 } from '../shared/types.js';
 import { getDataDir } from './crypto.js';
 import type { GitSyncDb } from './db.js';
@@ -74,6 +75,7 @@ async function detectLfsPointers(repoDir: string, sha: string): Promise<boolean>
 
 export interface RunSyncOptions {
   dryRun?: boolean;
+  trigger?: SyncTrigger;
 }
 
 function redactSecrets(text: string, secrets: string[]): string {
@@ -286,6 +288,7 @@ export async function runSyncRule(
     direction: rule.direction,
     branchScope: rule.branchScope,
     dryRun,
+    trigger: options.trigger ?? 'manual',
     status: 'running',
     summary: 'Starting sync…',
     changes: [],

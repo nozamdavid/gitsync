@@ -4,21 +4,36 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   ArrowRight,
+  Bell,
+  CalendarClock,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
+  Play,
   RefreshCw,
   Terminal,
+  User,
+  Webhook,
   XCircle,
 } from 'lucide-react';
-import type { Profile, SyncRun, SyncRunStatus } from '../../shared/types';
+import type {
+  Profile,
+  SyncRun,
+  SyncRunStatus,
+  SyncTrigger,
+  UpcomingRun,
+} from '../../shared/types';
 
 export interface ActivityViewProps {
   runs: SyncRun[];
+  upcoming: UpcomingRun[];
   profiles: Profile[];
   loading: boolean;
+  runningRuleIds: Set<string>;
   onRefresh: () => void;
+  onRunRule: (ruleId: string) => Promise<void>;
+  onRunDriftCheck: () => Promise<void>;
   liveLogsByRun: Record<string, string[]>;
 }
 
@@ -67,6 +82,21 @@ function statusMeta(status: SyncRunStatus): {
   }
 }
 
+function triggerMeta(trigger?: SyncTrigger): {
+  label: string;
+  icon: typeof User;
+  tone: 'neutral' | 'accent';
+} {
+  switch (trigger) {
+    case 'scheduler':
+      return { label: 'Scheduled', icon: CalendarClock, tone: 'accent' };
+    case 'webhook':
+      return { label: 'Webhook', icon: Webhook, tone: 'accent' };
+    default:
+      return { label: 'Manual', icon: User, tone: 'neutral' };
+  }
+}
+
 function formatDuration(start: string, end?: string): string {
   if (!end) return 'in progress';
   const ms = Math.max(0, Date.parse(end) - Date.parse(start));
@@ -74,16 +104,41 @@ function formatDuration(start: string, end?: string): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+function formatCountdown(nextRunAt: string, nowMs: number): string {
+  const diffMs = Date.parse(nextRunAt) - nowMs;
+  if (diffMs <= 30_000) return 'due now';
+  const totalSec = Math.round(diffMs / 1000);
+  const mins = Math.floor(totalSec / 60);
+  if (mins < 1) return `in ${totalSec}s`;
+  if (mins < 60) return `in ${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `in ${hrs}h ${remMins}m` : `in ${hrs}h`;
+}
+
+function formatInterval(minutes: number): string {
+  if (minutes < 60) return `every ${minutes}m`;
+  const hrs = minutes / 60;
+  return Number.isInteger(hrs) ? `every ${hrs}h` : `every ${minutes}m`;
+}
+
 export function ActivityView({
   runs,
+  upcoming,
   profiles,
   loading,
+  runningRuleIds,
   onRefresh,
+  onRunRule,
+  onRunDriftCheck,
   liveLogsByRun,
 }: ActivityViewProps) {
   const [expandedId, setExpandedId] = useState<string | null>(runs[0]?.id ?? null);
   const autoExpandedRef = useRef(false);
   const [statusFilter, setStatusFilter] = useState<'all' | SyncRunStatus>('all');
+  const [triggerFilter, setTriggerFilter] = useState<'all' | SyncTrigger>('all');
+  const [runningDrift, setRunningDrift] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     if (!autoExpandedRef.current && expandedId === null && runs.length > 0) {
@@ -92,9 +147,27 @@ export function ActivityView({
     }
   }, [runs, expandedId]);
 
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => clearInterval(id);
+  }, []);
+
   const profileMap = new Map(profiles.map((p) => [p.id, p]));
-  const filtered =
-    statusFilter === 'all' ? runs : runs.filter((r) => r.status === statusFilter);
+  const filtered = runs.filter((r) => {
+    if (statusFilter !== 'all' && r.status !== statusFilter) return false;
+    const effectiveTrigger: SyncTrigger = r.trigger ?? 'manual';
+    if (triggerFilter !== 'all' && effectiveTrigger !== triggerFilter) return false;
+    return true;
+  });
+
+  const handleRunDrift = async () => {
+    setRunningDrift(true);
+    try {
+      await onRunDriftCheck();
+    } finally {
+      setRunningDrift(false);
+    }
+  };
 
   return (
     <div className="flex flex-col h-full min-h-0">
@@ -107,11 +180,22 @@ export function ActivityView({
             Sync Activity
           </h1>
           <p className="text-[13px] mt-0.5" style={{ color: 'var(--fg-secondary)' }}>
-            Execution history, ref-level push details, conflict reports, and live git logs.
+            Upcoming scheduled runs, manual vs. automated triggers, ref-level diffs, and live git logs.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={triggerFilter}
+            onChange={(e) => setTriggerFilter(e.target.value as 'all' | SyncTrigger)}
+            className="gs-select"
+            aria-label="Filter runs by trigger"
+          >
+            <option value="all">All triggers</option>
+            <option value="manual">Manual</option>
+            <option value="scheduler">Scheduled</option>
+            <option value="webhook">Webhook</option>
+          </select>
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as 'all' | SyncRunStatus)}
@@ -136,230 +220,412 @@ export function ActivityView({
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto px-6 py-5">
-        {filtered.length === 0 ? (
-          <div
-            className="rounded-lg border px-6 py-10 text-center max-w-lg mx-auto mt-8"
-            style={{
-              background: 'var(--bg-subtle)',
-              borderColor: 'var(--border)',
-            }}
-          >
-            <Terminal size={22} className="mx-auto mb-2.5" style={{ color: 'var(--fg-muted)' }} />
-            <div className="text-[14px] font-medium" style={{ color: 'var(--fg)' }}>
-              No sync runs recorded yet
+      <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
+        {/* Coming Soon / Upcoming Scheduled Runs */}
+        <section>
+          <div className="flex items-center justify-between mb-2">
+            <div className="flex items-center gap-2">
+              <CalendarClock size={15} style={{ color: 'var(--accent)' }} />
+              <h2 className="text-[13.5px] font-semibold" style={{ color: 'var(--fg)' }}>
+                Coming Soon
+              </h2>
+              <span
+                className="px-1.5 py-0.5 text-[11px] font-mono rounded-full tabular-nums"
+                style={{ background: 'var(--bg-muted)', color: 'var(--fg-secondary)' }}
+              >
+                {upcoming.length}
+              </span>
             </div>
-            <p className="text-[13px] mt-1" style={{ color: 'var(--fg-secondary)' }}>
-              Configure a sync rule on any repository and run a Dry Run or Sync Now to inspect push
-              activity here.
-            </p>
+            <span className="text-[11.5px]" style={{ color: 'var(--fg-muted)' }}>
+              Scheduler checks every 30s
+            </span>
           </div>
-        ) : (
-          <div
-            className="rounded-lg border overflow-hidden divide-y"
-            style={{
-              borderColor: 'var(--border)',
-              background: 'var(--bg)',
-            }}
-          >
-            {filtered.map((run) => {
-              const expanded = expandedId === run.id;
-              const meta = statusMeta(run.status);
-              const profA = profileMap.get(run.profileAId);
-              const profB = profileMap.get(run.profileBId);
-              const logs = liveLogsByRun[run.id] ?? run.logs;
 
-              return (
-                <div key={run.id} style={{ borderColor: 'var(--border)' }}>
-                  <button
-                    type="button"
-                    onClick={() => setExpandedId(expanded ? null : run.id)}
-                    className="w-full flex items-center gap-3 px-4 py-3 text-left transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+          {upcoming.length === 0 ? (
+            <div
+              className="rounded-lg border px-4 py-3 text-[12.5px]"
+              style={{
+                borderColor: 'var(--border)',
+                background: 'var(--bg-subtle)',
+                color: 'var(--fg-secondary)',
+              }}
+            >
+              No scheduled runs queued yet. Set an auto-sync interval on any repository rule or
+              enable periodic drift checks in <span className="font-medium">Alerts &amp; Settings</span>.
+            </div>
+          ) : (
+            <div
+              className="rounded-lg border overflow-hidden divide-y"
+              style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}
+            >
+              {upcoming.map((item) => {
+                const profA = item.profileAId ? profileMap.get(item.profileAId) : undefined;
+                const profB = item.profileBId ? profileMap.get(item.profileBId) : undefined;
+                const isRunning =
+                  item.kind === 'rule_sync' ? runningRuleIds.has(item.id) : runningDrift;
+                const countdown = formatCountdown(item.nextRunAt, nowMs);
+                const dueSoon = countdown === 'due now';
+
+                return (
+                  <div
+                    key={`${item.kind}:${item.id}`}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
+                    style={{ borderColor: 'var(--border)' }}
                   >
-                    <span style={{ color: 'var(--fg-muted)' }}>
-                      {expanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-                    </span>
-
-                    <span
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11.5px] font-medium shrink-0"
-                      style={{
-                        color: meta.color,
-                        background: meta.bg,
-                        border: `1px solid ${meta.border}`,
-                      }}
-                    >
-                      {run.status === 'success' && <CheckCircle2 size={12} />}
-                      {(run.status === 'conflict' || run.status === 'partial') && (
-                        <AlertTriangle size={12} />
-                      )}
-                      {run.status === 'error' && <XCircle size={12} />}
-                      {run.status === 'running' && <RefreshCw size={12} className="animate-spin" />}
-                      {meta.label}
-                    </span>
-
-                    <span className="font-mono text-[13px] font-medium" style={{ color: 'var(--fg)' }}>
-                      {run.repoSlug}
-                    </span>
-
-                    {run.dryRun && (
+                    <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                       <span
-                        className="px-1.5 py-0.5 text-[11px] font-mono rounded"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11.5px] font-mono font-medium shrink-0"
+                        style={
+                          dueSoon
+                            ? {
+                                background: 'var(--accent-soft)',
+                                color: 'var(--accent-fg)',
+                                border: '1px solid var(--border-strong)',
+                              }
+                            : {
+                                background: 'var(--bg-muted)',
+                                color: 'var(--fg)',
+                              }
+                        }
+                      >
+                        <Clock size={11} />
+                        {countdown}
+                      </span>
+
+                      {item.kind === 'drift_check' ? (
+                        <span
+                          className="inline-flex items-center gap-1.5 text-[13px] font-medium"
+                          style={{ color: 'var(--fg)' }}
+                        >
+                          <Bell size={13} style={{ color: 'var(--accent)' }} />
+                          {item.label}
+                        </span>
+                      ) : (
+                        <>
+                          <span
+                            className="font-mono text-[13px] font-medium"
+                            style={{ color: 'var(--fg)' }}
+                          >
+                            {item.repoSlug}
+                          </span>
+                          <span
+                            className="inline-flex items-center gap-1 text-[12px]"
+                            style={{ color: 'var(--fg-secondary)' }}
+                          >
+                            <span>{profA?.name ?? 'A'}</span>
+                            {item.direction === 'a_to_b' && <ArrowRight size={12} />}
+                            {item.direction === 'b_to_a' && <ArrowLeft size={12} />}
+                            {item.direction === 'bidirectional' && <ArrowLeftRight size={12} />}
+                            <span>{profB?.name ?? 'B'}</span>
+                          </span>
+                        </>
+                      )}
+
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[11px] font-mono"
+                        style={{ background: 'var(--bg-subtle)', color: 'var(--fg-muted)', border: '1px solid var(--border)' }}
+                      >
+                        {formatInterval(item.intervalMinutes)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span
+                        className="text-[11.5px] font-mono hidden sm:inline"
+                        style={{ color: 'var(--fg-muted)' }}
+                        title={new Date(item.nextRunAt).toLocaleString()}
+                      >
+                        {new Date(item.nextRunAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() =>
+                          item.kind === 'drift_check'
+                            ? void handleRunDrift()
+                            : void onRunRule(item.id)
+                        }
+                        className="gs-btn gs-btn-sm"
+                      >
+                        {isRunning ? (
+                          <RefreshCw size={12} className="animate-spin" />
+                        ) : (
+                          <Play size={12} />
+                        )}
+                        {isRunning ? 'Running…' : 'Run now'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Past & Live Runs */}
+        <section>
+          <div className="flex items-center gap-2 mb-2">
+            <Terminal size={15} style={{ color: 'var(--fg-muted)' }} />
+            <h2 className="text-[13.5px] font-semibold" style={{ color: 'var(--fg)' }}>
+              Run History
+            </h2>
+            <span
+              className="px-1.5 py-0.5 text-[11px] font-mono rounded-full tabular-nums"
+              style={{ background: 'var(--bg-muted)', color: 'var(--fg-secondary)' }}
+            >
+              {filtered.length}
+            </span>
+          </div>
+
+          {filtered.length === 0 ? (
+            <div
+              className="rounded-lg border px-6 py-10 text-center max-w-lg mx-auto mt-4"
+              style={{
+                background: 'var(--bg-subtle)',
+                borderColor: 'var(--border)',
+              }}
+            >
+              <Terminal size={22} className="mx-auto mb-2.5" style={{ color: 'var(--fg-muted)' }} />
+              <div className="text-[14px] font-medium" style={{ color: 'var(--fg)' }}>
+                {runs.length === 0 ? 'No sync runs recorded yet' : 'No runs match the active filters'}
+              </div>
+              <p className="text-[13px] mt-1" style={{ color: 'var(--fg-secondary)' }}>
+                {runs.length === 0
+                  ? 'Configure a sync rule on any repository and run a Dry Run or Sync Now to inspect push activity here.'
+                  : 'Try clearing the status or trigger filter to see all recorded runs.'}
+              </p>
+            </div>
+          ) : (
+            <div
+              className="rounded-lg border overflow-hidden divide-y"
+              style={{
+                borderColor: 'var(--border)',
+                background: 'var(--bg)',
+              }}
+            >
+              {filtered.map((run) => {
+                const expanded = expandedId === run.id;
+                const meta = statusMeta(run.status);
+                const trig = triggerMeta(run.trigger);
+                const TrigIcon = trig.icon;
+                const profA = profileMap.get(run.profileAId);
+                const profB = profileMap.get(run.profileBId);
+                const logs = liveLogsByRun[run.id] ?? run.logs;
+
+                return (
+                  <div key={run.id} style={{ borderColor: 'var(--border)' }}>
+                    <button
+                      type="button"
+                      onClick={() => setExpandedId(expanded ? null : run.id)}
+                      className="w-full flex items-center gap-2.5 px-4 py-3 text-left transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+                    >
+                      <span style={{ color: 'var(--fg-muted)' }}>
+                        {expanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                      </span>
+
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11.5px] font-medium shrink-0"
                         style={{
-                          background: 'var(--bg-muted)',
-                          color: 'var(--fg-secondary)',
+                          color: meta.color,
+                          background: meta.bg,
+                          border: `1px solid ${meta.border}`,
                         }}
                       >
-                        dry-run
+                        {run.status === 'success' && <CheckCircle2 size={12} />}
+                        {(run.status === 'conflict' || run.status === 'partial') && (
+                          <AlertTriangle size={12} />
+                        )}
+                        {run.status === 'error' && <XCircle size={12} />}
+                        {run.status === 'running' && <RefreshCw size={12} className="animate-spin" />}
+                        {meta.label}
                       </span>
-                    )}
 
-                    <span
-                      className="inline-flex items-center gap-1 text-[12px] shrink-0"
-                      style={{ color: 'var(--fg-secondary)' }}
-                    >
-                      <span>{profA?.name ?? 'A'}</span>
-                      {run.direction === 'a_to_b' && <ArrowRight size={12} />}
-                      {run.direction === 'b_to_a' && <ArrowLeft size={12} />}
-                      {run.direction === 'bidirectional' && <ArrowLeftRight size={12} />}
-                      <span>{profB?.name ?? 'B'}</span>
-                    </span>
+                      <span
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium shrink-0"
+                        style={
+                          trig.tone === 'accent'
+                            ? {
+                                background: 'var(--accent-soft)',
+                                color: 'var(--accent-fg)',
+                              }
+                            : {
+                                background: 'var(--bg-muted)',
+                                color: 'var(--fg-secondary)',
+                              }
+                        }
+                        title={`Triggered by ${trig.label.toLowerCase()}`}
+                      >
+                        <TrigIcon size={11} />
+                        {trig.label}
+                      </span>
 
-                    <span
-                      className="flex-1 text-[12.5px] truncate"
-                      style={{ color: 'var(--fg-secondary)' }}
-                    >
-                      {run.summary}
-                    </span>
+                      <span className="font-mono text-[13px] font-medium shrink-0" style={{ color: 'var(--fg)' }}>
+                        {run.repoSlug}
+                      </span>
 
-                    <span
-                      className="inline-flex items-center gap-1 text-[11.5px] font-mono shrink-0"
-                      style={{ color: 'var(--fg-muted)' }}
-                    >
-                      <Clock size={12} />
-                      {formatDuration(run.startedAt, run.finishedAt)}
-                    </span>
+                      {run.dryRun && (
+                        <span
+                          className="px-1.5 py-0.5 text-[11px] font-mono rounded shrink-0"
+                          style={{
+                            background: 'var(--bg-muted)',
+                            color: 'var(--fg-secondary)',
+                          }}
+                        >
+                          dry-run
+                        </span>
+                      )}
 
-                    <span
-                      className="text-[11.5px] font-mono shrink-0 hidden sm:inline"
-                      style={{ color: 'var(--fg-muted)' }}
-                    >
-                      {new Date(run.startedAt).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        second: '2-digit',
-                      })}
-                    </span>
-                  </button>
+                      <span
+                        className="inline-flex items-center gap-1 text-[12px] shrink-0"
+                        style={{ color: 'var(--fg-secondary)' }}
+                      >
+                        <span>{profA?.name ?? 'A'}</span>
+                        {run.direction === 'a_to_b' && <ArrowRight size={12} />}
+                        {run.direction === 'b_to_a' && <ArrowLeft size={12} />}
+                        {run.direction === 'bidirectional' && <ArrowLeftRight size={12} />}
+                        <span>{profB?.name ?? 'B'}</span>
+                      </span>
 
-                  {expanded && (
-                    <div
-                      className="px-4 pb-4 pt-3 border-t space-y-3"
-                      style={{
-                        background: 'var(--bg-subtle)',
-                        borderColor: 'var(--border)',
-                      }}
-                    >
-                      {run.changes.length > 0 && (
+                      <span
+                        className="flex-1 text-[12.5px] truncate"
+                        style={{ color: 'var(--fg-secondary)' }}
+                      >
+                        {run.summary}
+                      </span>
+
+                      <span
+                        className="inline-flex items-center gap-1 text-[11.5px] font-mono shrink-0"
+                        style={{ color: 'var(--fg-muted)' }}
+                      >
+                        <Clock size={12} />
+                        {formatDuration(run.startedAt, run.finishedAt)}
+                      </span>
+
+                      <span
+                        className="text-[11.5px] font-mono shrink-0 hidden sm:inline"
+                        style={{ color: 'var(--fg-muted)' }}
+                      >
+                        {new Date(run.startedAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })}
+                      </span>
+                    </button>
+
+                    {expanded && (
+                      <div
+                        className="px-4 pb-4 pt-3 border-t space-y-3"
+                        style={{
+                          background: 'var(--bg-subtle)',
+                          borderColor: 'var(--border)',
+                        }}
+                      >
+                        {run.changes.length > 0 && (
+                          <div>
+                            <div
+                              className="text-[11.5px] font-semibold uppercase tracking-wider mb-1.5"
+                              style={{ color: 'var(--fg-muted)' }}
+                            >
+                              Ref Changes ({run.changes.length})
+                            </div>
+                            <div
+                              className="rounded-md border overflow-hidden divide-y text-[12px]"
+                              style={{
+                                borderColor: 'var(--border)',
+                                background: 'var(--bg)',
+                              }}
+                            >
+                              {run.changes.map((ch, idx) => (
+                                <div
+                                  key={`${ch.ref}-${idx}`}
+                                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5"
+                                  style={{ borderColor: 'var(--border)' }}
+                                >
+                                  <span className="font-mono font-medium" style={{ color: 'var(--fg)' }}>
+                                    {ch.ref}
+                                  </span>
+                                  <div className="flex items-center gap-2 font-mono text-[11.5px]">
+                                    {ch.oldSha && ch.action !== 'deleted' && (
+                                      <span style={{ color: 'var(--fg-muted)' }}>
+                                        {ch.oldSha.slice(0, 7)} →
+                                      </span>
+                                    )}
+                                    {ch.action === 'deleted' && ch.oldSha && (
+                                      <span className="line-through" style={{ color: 'var(--fg-muted)' }}>
+                                        {ch.oldSha.slice(0, 7)}
+                                      </span>
+                                    )}
+                                    {ch.newSha && ch.action !== 'deleted' && (
+                                      <span style={{ color: 'var(--fg)' }}>{ch.newSha.slice(0, 7)}</span>
+                                    )}
+                                    <span
+                                      className="px-1.5 py-0.5 rounded font-sans font-medium"
+                                      style={{
+                                        background:
+                                          ch.action === 'conflict' || ch.action === 'deleted'
+                                            ? 'var(--warning-soft)'
+                                            : ch.action === 'error'
+                                              ? 'var(--danger-soft)'
+                                              : ch.action === 'up_to_date' || ch.action === 'skipped'
+                                                ? 'var(--bg-muted)'
+                                                : 'var(--success-soft)',
+                                        color:
+                                          ch.action === 'conflict' || ch.action === 'deleted'
+                                            ? 'var(--warning)'
+                                            : ch.action === 'error'
+                                              ? 'var(--danger)'
+                                              : ch.action === 'up_to_date' || ch.action === 'skipped'
+                                                ? 'var(--fg-secondary)'
+                                                : 'var(--success)',
+                                      }}
+                                    >
+                                      {ch.action.replace('_', ' ')}
+                                    </span>
+                                  </div>
+                                  {ch.detail && (
+                                    <div
+                                      className="w-full text-[11.5px]"
+                                      style={{ color: 'var(--fg-secondary)' }}
+                                    >
+                                      {ch.detail}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
                         <div>
                           <div
                             className="text-[11.5px] font-semibold uppercase tracking-wider mb-1.5"
                             style={{ color: 'var(--fg-muted)' }}
                           >
-                            Ref Changes ({run.changes.length})
+                            Log Output
                           </div>
-                          <div
-                            className="rounded-md border overflow-hidden divide-y text-[12px]"
+                          <pre
+                            className="rounded-md border p-3 text-[12px] font-mono overflow-x-auto max-h-64 overflow-y-auto m-0 leading-relaxed"
                             style={{
                               borderColor: 'var(--border)',
                               background: 'var(--bg)',
+                              color: 'var(--fg-secondary)',
                             }}
                           >
-                            {run.changes.map((ch, idx) => (
-                              <div
-                                key={`${ch.ref}-${idx}`}
-                                className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5"
-                                style={{ borderColor: 'var(--border)' }}
-                              >
-                                <span className="font-mono font-medium" style={{ color: 'var(--fg)' }}>
-                                  {ch.ref}
-                                </span>
-                                <div className="flex items-center gap-2 font-mono text-[11.5px]">
-                                  {ch.oldSha && ch.action !== 'deleted' && (
-                                    <span style={{ color: 'var(--fg-muted)' }}>
-                                      {ch.oldSha.slice(0, 7)} →
-                                    </span>
-                                  )}
-                                  {ch.action === 'deleted' && ch.oldSha && (
-                                    <span className="line-through" style={{ color: 'var(--fg-muted)' }}>
-                                      {ch.oldSha.slice(0, 7)}
-                                    </span>
-                                  )}
-                                  {ch.newSha && ch.action !== 'deleted' && (
-                                    <span style={{ color: 'var(--fg)' }}>{ch.newSha.slice(0, 7)}</span>
-                                  )}
-                                  <span
-                                    className="px-1.5 py-0.5 rounded font-sans font-medium"
-                                    style={{
-                                      background:
-                                        ch.action === 'conflict' || ch.action === 'deleted'
-                                          ? 'var(--warning-soft)'
-                                          : ch.action === 'error'
-                                            ? 'var(--danger-soft)'
-                                            : ch.action === 'up_to_date' || ch.action === 'skipped'
-                                              ? 'var(--bg-muted)'
-                                              : 'var(--success-soft)',
-                                      color:
-                                        ch.action === 'conflict' || ch.action === 'deleted'
-                                          ? 'var(--warning)'
-                                          : ch.action === 'error'
-                                            ? 'var(--danger)'
-                                            : ch.action === 'up_to_date' || ch.action === 'skipped'
-                                              ? 'var(--fg-secondary)'
-                                              : 'var(--success)',
-                                    }}
-                                  >
-                                    {ch.action.replace('_', ' ')}
-                                  </span>
-                                </div>
-                                {ch.detail && (
-                                  <div
-                                    className="w-full text-[11.5px]"
-                                    style={{ color: 'var(--fg-secondary)' }}
-                                  >
-                                    {ch.detail}
-                                  </div>
-                                )}
-                              </div>
-                            ))}
-                          </div>
+                            {logs.length > 0 ? logs.join('\n') : '(no log lines)'}
+                          </pre>
                         </div>
-                      )}
-
-                      <div>
-                        <div
-                          className="text-[11.5px] font-semibold uppercase tracking-wider mb-1.5"
-                          style={{ color: 'var(--fg-muted)' }}
-                        >
-                          Log Output
-                        </div>
-                        <pre
-                          className="rounded-md border p-3 text-[12px] font-mono overflow-x-auto max-h-64 overflow-y-auto m-0 leading-relaxed"
-                          style={{
-                            borderColor: 'var(--border)',
-                            background: 'var(--bg)',
-                            color: 'var(--fg-secondary)',
-                          }}
-                        >
-                          {logs.length > 0 ? logs.join('\n') : '(no log lines)'}
-                        </pre>
                       </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       </div>
     </div>
   );

@@ -3,6 +3,7 @@ import { streamSSE } from 'hono/streaming';
 import type { SyncEvent, SyncRun } from '../../shared/types.js';
 import type { Db } from '../db.js';
 import { notifySyncRun } from '../notifications/telegram.js';
+import { listUpcomingRuns } from '../scheduler.js';
 import { runSyncRule, syncEventBus } from '../sync-engine.js';
 
 export function createSyncRouter(db: Db): Hono {
@@ -25,7 +26,7 @@ export function createSyncRouter(db: Db): Hono {
           },
         },
         id,
-        { dryRun: Boolean(body.dryRun) }
+        { dryRun: Boolean(body.dryRun), trigger: 'manual' }
       );
       return c.json({ run });
     } catch (err) {
@@ -52,7 +53,7 @@ export function createSyncRouter(db: Db): Hono {
             },
           },
           rule.id,
-          { dryRun }
+          { dryRun, trigger: 'manual' }
         );
         runs.push(run);
       } catch {
@@ -61,6 +62,10 @@ export function createSyncRouter(db: Db): Hono {
     }
 
     return c.json({ runs, count: runs.length });
+  });
+
+  app.get('/sync/upcoming', (c) => {
+    return c.json({ upcoming: listUpcomingRuns(db), now: new Date().toISOString() });
   });
 
   app.get('/sync/runs', (c) => {

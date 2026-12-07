@@ -18,6 +18,7 @@ import type {
   TelegramConfigInput,
   TelegramDetectedChat,
   TgCliStatus,
+  UpcomingRun,
   UpdateProfileInput,
   UpsertSyncRuleInput,
   WebhookConfig,
@@ -228,6 +229,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ dryRun }),
     }),
+  listUpcomingRuns: () => request<{ upcoming: UpcomingRun[]; now: string }>('/api/sync/upcoming'),
   listRuns: (limit = 50, repoSlug?: string) => {
     const params = new URLSearchParams({ limit: String(limit) });
     if (repoSlug) params.set('repoSlug', repoSlug);

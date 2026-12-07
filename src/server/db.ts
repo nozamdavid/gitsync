@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS sync_runs (
   direction TEXT NOT NULL,
   branch_scope TEXT NOT NULL,
   dry_run INTEGER NOT NULL DEFAULT 0,
+  trigger_source TEXT NOT NULL DEFAULT 'manual',
   status TEXT NOT NULL,
   summary TEXT NOT NULL DEFAULT '',
   changes_json TEXT NOT NULL DEFAULT '[]',
@@ -189,6 +190,12 @@ export function createDb(dataDir?: string): Db {
   }
   if (!ruleCols.includes('sync_default_branch')) {
     sqlite.exec('ALTER TABLE sync_rules ADD COLUMN sync_default_branch INTEGER NOT NULL DEFAULT 0;');
+  }
+  const runCols = (sqlite.prepare('PRAGMA table_info(sync_runs)').all() as unknown as Array<{ name: string }>).map(
+    (c) => c.name
+  );
+  if (!runCols.includes('trigger_source')) {
+    sqlite.exec("ALTER TABLE sync_runs ADD COLUMN trigger_source TEXT NOT NULL DEFAULT 'manual';");
   }
 
   const now = () => new Date().toISOString();
@@ -585,6 +592,7 @@ export function createDb(dataDir?: string): Db {
     direction: string;
     branch_scope: string;
     dry_run: number;
+    trigger_source: string;
     status: string;
     summary: string;
     changes_json: string;
@@ -603,6 +611,7 @@ export function createDb(dataDir?: string): Db {
       direction: row.direction as SyncRun['direction'],
       branchScope: row.branch_scope as SyncRun['branchScope'],
       dryRun: Boolean(row.dry_run),
+      trigger: (row.trigger_source as SyncRun['trigger']) || 'manual',
       status: row.status as SyncRunStatus,
       summary: row.summary,
       changes: JSON.parse(row.changes_json) as SyncRun['changes'],
@@ -617,8 +626,8 @@ export function createDb(dataDir?: string): Db {
       .prepare(
         `INSERT INTO sync_runs
           (id, rule_id, repo_slug, profile_a_id, profile_b_id, direction, branch_scope,
-           dry_run, status, summary, changes_json, logs_json, started_at, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           dry_run, trigger_source, status, summary, changes_json, logs_json, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         run.id,
@@ -629,6 +638,7 @@ export function createDb(dataDir?: string): Db {
         run.direction,
         run.branchScope,
         run.dryRun ? 1 : 0,
+        run.trigger ?? 'manual',
         run.status,
         run.summary,
         JSON.stringify(run.changes ?? []),

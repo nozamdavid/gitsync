@@ -227,6 +227,8 @@ export interface CompareResponse {
 
 export type SyncRunStatus = 'running' | 'success' | 'partial' | 'conflict' | 'error';
 
+export type SyncTrigger = 'manual' | 'scheduler' | 'webhook';
+
 export interface SyncRefChange {
   ref: string;
   action:
@@ -254,12 +256,28 @@ export interface SyncRun {
   direction: SyncDirection;
   branchScope: BranchScope;
   dryRun: boolean;
+  trigger?: SyncTrigger;
   status: SyncRunStatus;
   summary: string;
   changes: SyncRefChange[];
   logs: string[];
   startedAt: string;
   finishedAt?: string;
+}
+
+export interface UpcomingRun {
+  kind: 'rule_sync' | 'drift_check';
+  id: string;
+  label: string;
+  repoSlug?: string;
+  profileAId?: string;
+  profileBId?: string;
+  direction?: SyncDirection;
+  branchScope?: BranchScope;
+  intervalMinutes: number;
+  lastRunAt?: string;
+  nextRunAt: string;
+  dueNow: boolean;
 }
 
 export interface SyncEvent {

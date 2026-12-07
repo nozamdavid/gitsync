@@ -1,3 +1,4 @@
+import type { UpcomingRun } from '../shared/types.js';
 import type { GitSyncDb } from './db.js';
 import {
   getTelegramConfig,
@@ -5,6 +6,56 @@ import {
   runDriftCheck,
 } from './notifications/telegram.js';
 import { isRuleRunning, runSyncRule } from './sync-engine.js';
+
+export function listUpcomingRuns(db: GitSyncDb, nowMs = Date.now()): UpcomingRun[] {
+  const upcoming: UpcomingRun[] = [];
+
+  for (const rule of db.listSyncRules()) {
+    if (!rule.enabled || rule.intervalMinutes <= 0) continue;
+    const dueMs = rule.intervalMinutes * 60_000;
+    const lastMs = rule.lastRunAt ? Date.parse(rule.lastRunAt) : 0;
+    const nextMs = lastMs ? lastMs + dueMs : nowMs;
+    upcoming.push({
+      kind: 'rule_sync',
+      id: rule.id,
+      label: rule.repoSlug,
+      repoSlug: rule.repoSlug,
+      profileAId: rule.profileAId,
+      profileBId: rule.profileBId,
+      direction: rule.direction,
+      branchScope: rule.branchScope,
+      intervalMinutes: rule.intervalMinutes,
+      lastRunAt: rule.lastRunAt,
+      nextRunAt: new Date(nextMs).toISOString(),
+      dueNow: nextMs <= nowMs,
+    });
+  }
+
+  const tg = getTelegramConfig(db);
+  if (
+    tg.enabled &&
+    tg.hasBotToken &&
+    tg.chatId &&
+    tg.notifyOnDrift &&
+    tg.driftCheckIntervalMinutes > 0
+  ) {
+    const dueMs = tg.driftCheckIntervalMinutes * 60_000;
+    const lastMs = tg.lastDriftCheckAt ? Date.parse(tg.lastDriftCheckAt) : 0;
+    const nextMs = lastMs ? lastMs + dueMs : nowMs;
+    upcoming.push({
+      kind: 'drift_check',
+      id: 'telegram-drift-check',
+      label: 'Telegram Drift Check',
+      intervalMinutes: tg.driftCheckIntervalMinutes,
+      lastRunAt: tg.lastDriftCheckAt,
+      nextRunAt: new Date(nextMs).toISOString(),
+      dueNow: nextMs <= nowMs,
+    });
+  }
+
+  upcoming.sort((a, b) => Date.parse(a.nextRunAt) - Date.parse(b.nextRunAt));
+  return upcoming;
+}
 
 export class SyncScheduler {
   private timer: NodeJS.Timeout | null = null;
@@ -52,7 +103,7 @@ export class SyncScheduler {
               },
             },
             rule.id,
-            { dryRun: false }
+            { dryRun: false, trigger: 'scheduler' }
           );
         } catch {
           // Errors are already recorded on the SyncRun & SyncRule

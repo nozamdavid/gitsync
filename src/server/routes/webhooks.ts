@@ -167,7 +167,7 @@ export function createWebhooksRouter(db: Db): Hono {
       void runSyncRule(
         { db, onRunFinished: (run) => notifySyncRun(db, run).then(() => undefined) },
         rule.id,
-        { dryRun: false }
+        { dryRun: false, trigger: 'webhook' }
       );
     }
 

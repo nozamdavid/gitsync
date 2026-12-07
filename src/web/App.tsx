@@ -7,6 +7,7 @@ import type {
   SyncEvent,
   SyncRule,
   SyncRun,
+  UpcomingRun,
 } from '../shared/types';
 import { api, subscribeSyncEvents } from './lib/api';
 import { ActivityView } from './components/ActivityView';
@@ -67,6 +68,7 @@ export function App() {
     return new URLSearchParams(window.location.search).get('repo')?.trim().toLowerCase() || null;
   });
   const [runs, setRuns] = useState<SyncRun[]>([]);
+  const [upcomingRuns, setUpcomingRuns] = useState<UpcomingRun[]>([]);
   const [loadingRuns, setLoadingRuns] = useState<boolean>(false);
   const [runningRuleIds, setRunningRuleIds] = useState<Set<string>>(() => new Set());
   const [runningAll, setRunningAll] = useState<boolean>(false);
@@ -91,8 +93,12 @@ export function App() {
   const loadRuns = useCallback(async () => {
     setLoadingRuns(true);
     try {
-      const res = await api.listRuns(60);
-      setRuns(res.runs);
+      const [runsRes, upcomingRes] = await Promise.all([
+        api.listRuns(60),
+        api.listUpcomingRuns(),
+      ]);
+      setRuns(runsRes.runs);
+      setUpcomingRuns(upcomingRes.upcoming);
     } catch {
       // keep existing runs on transient failure
     } finally {
@@ -359,20 +365,33 @@ export function App() {
         {activeTab === 'activity' && (
           <ActivityView
             runs={runs}
+            upcoming={upcomingRuns}
             profiles={profiles}
             loading={loadingRuns}
+            runningRuleIds={runningRuleIds}
             onRefresh={() => void loadRuns()}
+            onRunRule={async (ruleId) => {
+              await handleRunRule(ruleId, false);
+            }}
+            onRunDriftCheck={async () => {
+              await api.runDriftCheck(true);
+              await loadRuns();
+            }}
             liveLogsByRun={liveLogsByRun}
           />
         )}
 
         {activeTab === 'settings' && (
           <SettingsView
-            onConfigChanged={() => void loadTelegramStatus()}
+            onConfigChanged={() => {
+              void loadTelegramStatus();
+              void loadRuns();
+            }}
             onRulesImported={async () => {
               await loadCompare({
                 profileIds: selectedProfileIds.length > 0 ? selectedProfileIds : undefined,
               });
+              await loadRuns();
             }}
           />
         )}
@@ -386,6 +405,7 @@ export function App() {
               await loadCompare({
                 profileIds: selectedProfileIds.length > 0 ? selectedProfileIds : undefined,
               });
+              await loadRuns();
             }}
             onRunRule={handleRunRule}
             runningRuleIds={runningRuleIds}

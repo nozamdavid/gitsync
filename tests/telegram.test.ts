@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { RemoteRepo } from '../src/shared/types.js';
 import { createDb } from '../src/server/db.js';
+import { listUpcomingRuns } from '../src/server/scheduler.js';
 import {
   detectTelegramChats,
   escapeTelegramHtml,
@@ -192,6 +193,87 @@ describe('Telegram notifications & drift monitoring', () => {
     );
     expect(sentMessages).toHaveLength(4);
     expect(sentMessages[3]).toContain('Conflict');
+
+    db.close();
+  });
+
+  it('lists upcoming scheduled rule syncs and drift checks chronologically and persists run triggers', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'gitsync-upcoming-'));
+    tempDirs.push(dir);
+    const db = createDb(dir);
+
+    const gh = db.createProfile({ name: 'GitHub', provider: 'github', username: 'alice' }, { token: 'a' });
+    const tngl = db.createProfile({ name: 'Tangled', provider: 'tangled', username: 'alice.tngl.sh' }, { token: 'b' });
+
+    const nowMs = Date.parse('2026-12-07T18:00:00.000Z');
+    const ruleSlow = db.upsertSyncRule({
+      repoSlug: 'slow-repo',
+      profileAId: gh.id,
+      profileBId: tngl.id,
+      enabled: true,
+      direction: 'a_to_b',
+      branchScope: 'main_only',
+      intervalMinutes: 60,
+    });
+    db.updateSyncRuleRunState(ruleSlow.id, { lastRunAt: '2026-12-07T17:30:00.000Z' }); // due 18:30
+
+    const ruleFast = db.upsertSyncRule({
+      repoSlug: 'fast-repo',
+      profileAId: gh.id,
+      profileBId: tngl.id,
+      enabled: true,
+      direction: 'bidirectional',
+      branchScope: 'all',
+      intervalMinutes: 15,
+    });
+    db.updateSyncRuleRunState(ruleFast.id, { lastRunAt: '2026-12-07T17:50:00.000Z' }); // due 18:05
+
+    // Disabled / manual-only rules should not appear in upcoming
+    db.upsertSyncRule({
+      repoSlug: 'manual-repo',
+      profileAId: gh.id,
+      profileBId: tngl.id,
+      enabled: true,
+      direction: 'a_to_b',
+      branchScope: 'all',
+      intervalMinutes: 0,
+    });
+
+    updateTelegramConfig(db, {
+      enabled: true,
+      botToken: '123:ABC',
+      chatId: '555',
+      notifyOnDrift: true,
+      driftCheckIntervalMinutes: 30,
+    });
+
+    const upcoming = listUpcomingRuns(db, nowMs);
+    expect(upcoming.map((u) => u.label)).toEqual([
+      'Telegram Drift Check', // never ran -> due now (18:00)
+      'fast-repo',            // due 18:05
+      'slow-repo',            // due 18:30
+    ]);
+    expect(upcoming[0].dueNow).toBe(true);
+    expect(upcoming[1].dueNow).toBe(false);
+
+    // Verify trigger persistence on sync_runs
+    db.insertSyncRun({
+      id: 'r-sched',
+      ruleId: ruleFast.id,
+      repoSlug: 'fast-repo',
+      profileAId: gh.id,
+      profileBId: tngl.id,
+      direction: 'bidirectional',
+      branchScope: 'all',
+      dryRun: false,
+      trigger: 'scheduler',
+      status: 'success',
+      summary: 'Up to date',
+      changes: [],
+      logs: [],
+      startedAt: '2026-12-07T17:50:00.000Z',
+    });
+    expect(db.getSyncRun('r-sched')?.trigger).toBe('scheduler');
 
     db.close();
   });
