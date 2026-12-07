@@ -584,16 +584,38 @@ export function CompareView({
   const allFilteredSelected =
     filteredRows.length > 0 && filteredRows.every((r) => selectedSlugs.has(r.slug));
 
-  const toggleRow = (slug: string) => {
+  const lastToggledSlugRef = useRef<string | null>(null);
+  const shiftClickRef = useRef<boolean>(false);
+
+  const toggleRow = (slug: string, shiftKey = false) => {
+    const anchorSlug = lastToggledSlugRef.current;
     setSelectedSlugs((prev) => {
       const next = new Set(prev);
-      if (next.has(slug)) next.delete(slug);
-      else next.add(slug);
+      const shouldSelect = !next.has(slug);
+
+      if (shiftKey && anchorSlug) {
+        const anchorIdx = filteredRows.findIndex((r) => r.slug === anchorSlug);
+        const targetIdx = filteredRows.findIndex((r) => r.slug === slug);
+        if (anchorIdx !== -1 && targetIdx !== -1) {
+          const start = Math.min(anchorIdx, targetIdx);
+          const end = Math.max(anchorIdx, targetIdx);
+          for (let i = start; i <= end; i += 1) {
+            if (shouldSelect) next.add(filteredRows[i].slug);
+            else next.delete(filteredRows[i].slug);
+          }
+          return next;
+        }
+      }
+
+      if (shouldSelect) next.add(slug);
+      else next.delete(slug);
       return next;
     });
+    lastToggledSlugRef.current = slug;
   };
 
   const toggleAllFiltered = () => {
+    lastToggledSlugRef.current = null;
     setSelectedSlugs((prev) => {
       if (allFilteredSelected) {
         const next = new Set(prev);
@@ -607,6 +629,7 @@ export function CompareView({
   };
 
   const clearSelection = () => {
+    lastToggledSlugRef.current = null;
     setSelectedSlugs(new Set());
     setBatchError(null);
   };
@@ -1186,12 +1209,27 @@ export function CompareView({
                     aria-selected={selected}
                   >
                     {/* Selection */}
-                    <td className="w-9 px-2 py-2.5">
+                    <td
+                      className="w-9 px-2 py-2.5"
+                      onClick={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => {
+                        if (e.shiftKey) e.preventDefault();
+                      }}
+                    >
                       <input
                         type="checkbox"
                         checked={selected}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={() => toggleRow(row.slug)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          shiftClickRef.current = e.shiftKey;
+                        }}
+                        onChange={(e) => {
+                          const shift =
+                            shiftClickRef.current ||
+                            Boolean((e.nativeEvent as MouseEvent | KeyboardEvent).shiftKey);
+                          shiftClickRef.current = false;
+                          toggleRow(row.slug, shift);
+                        }}
                         aria-label={`Select ${row.displayName}`}
                         className="h-3.5 w-3.5 accent-[var(--accent)] cursor-pointer"
                       />
