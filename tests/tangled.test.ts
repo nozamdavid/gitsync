@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDb } from '../src/server/db.js';
-import { parseTangledGitRefsBytes } from '../src/server/providers/tangled.js';
+import { normalizeKnotOrigin, parseTangledGitRefsBytes } from '../src/server/providers/tangled.js';
 
 describe('Tangled git refs parser', () => {
   it('parses base64 git show-ref output into branches and tags while filtering peeled tags', () => {
@@ -29,6 +29,14 @@ describe('Tangled git refs parser', () => {
 
   it('returns empty arrays for blank input', () => {
     expect(parseTangledGitRefsBytes('')).toEqual({ branches: [], tags: [] });
+  });
+
+  it('normalizes Knot v1.20 subpath endpoints (/repo/<id>) down to knot origin', () => {
+    expect(normalizeKnotOrigin('https://knot1.tangled.sh/repo/76duudyru2pqjwluky7seaaumu')).toBe(
+      'https://knot1.tangled.sh'
+    );
+    expect(normalizeKnotOrigin('knot1.tangled.sh')).toBe('https://knot1.tangled.sh');
+    expect(normalizeKnotOrigin('https://knot1.tangled.sh/')).toBe('https://knot1.tangled.sh');
   });
 });
 

@@ -314,13 +314,24 @@ function isDid(value: string): boolean {
   return /^did:[a-z0-9]+:.+$/i.test(value);
 }
 
-/** Accept a bare hostname ("knot1.tangled.sh") or a full URL and normalise it. */
-function normalizeKnotHint(value: string | undefined): string | undefined {
+/**
+ * Accept a bare hostname ("knot1.tangled.sh") or a full URL (including Knot v1.20
+ * `#tangled_knot` endpoints with a `/repo/<id>` path suffix) and normalise to origin.
+ */
+export function normalizeKnotOrigin(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   if (!trimmed) return undefined;
   const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
-  const normalized = normalizeBaseUrl(withScheme);
-  return normalized || undefined;
+  try {
+    return new URL(withScheme).origin;
+  } catch {
+    const normalized = normalizeBaseUrl(withScheme);
+    return normalized || undefined;
+  }
+}
+
+function normalizeKnotHint(value: string | undefined): string | undefined {
+  return normalizeKnotOrigin(value);
 }
 
 function xrpcUrl(
@@ -565,15 +576,18 @@ function extractPdsUrl(doc: DidDocument | null | undefined): string | undefined 
   return undefined;
 }
 
-/** The Knot serving a repo DID, falling back to its `#atproto_pds` endpoint. */
+/**
+ * The Knot serving a repo DID, normalised to its origin (stripping any `/repo/<id>`
+ * subpath introduced by Knot v1.20+), falling back to `#atproto_pds`.
+ */
 function extractKnotUrl(doc: DidDocument | null | undefined): string | undefined {
   for (const service of didServices(doc)) {
     if (serviceMatches(service, ['TangledKnot'], ['#tangled_knot'])) {
-      const endpoint = serviceEndpoint(service);
+      const endpoint = normalizeKnotOrigin(serviceEndpoint(service));
       if (endpoint) return endpoint;
     }
   }
-  return extractPdsUrl(doc);
+  return normalizeKnotOrigin(extractPdsUrl(doc));
 }
 
 function handleFromDidDoc(doc: DidDocument | null | undefined): string | undefined {
@@ -1122,7 +1136,8 @@ function ownerHandleFor(identity: TangledIdentity, profile: Profile): string {
 }
 
 function cloneUrlHttpsFor(knotUrl: string, repoDid: string): string {
-  return `${normalizeBaseUrl(knotUrl)}/${repoDid}`;
+  const origin = normalizeKnotOrigin(knotUrl) ?? normalizeBaseUrl(knotUrl);
+  return `${origin}/${repoDid}`;
 }
 
 function cloneUrlSshFor(owner: string, name: string): string {
@@ -1500,14 +1515,14 @@ async function getGitTransportAuth(
 
   const knotHint =
     normalizeKnotHint(repo.meta?.knotUrl) ||
-    profile.knotUrl ||
+    normalizeKnotHint(repo.cloneUrlHttps) ||
+    normalizeKnotHint(profile.knotUrl) ||
     DEFAULT_KNOT_URL;
-  const httpsUrl =
-    repo.cloneUrlHttps ||
-    cloneUrlHttpsFor(
-      normalizeKnotHint(knotHint) ?? DEFAULT_KNOT_URL,
-      repo.remoteId
-    );
+  const repoDid = repo.meta?.repoDid || repo.remoteId;
+  // Always construct `<knotOrigin>/<repoDid>` so cached pre-fix URLs with `/repo/<id>/` self-heal.
+  const httpsUrl = isDid(repoDid)
+    ? cloneUrlHttpsFor(knotHint, repoDid)
+    : repo.cloneUrlHttps || cloneUrlHttpsFor(knotHint, repoDid);
 
   // Public Tangled repos are readable over HTTPS without any credentials.
   if (operation === 'fetch') {
@@ -1522,7 +1537,12 @@ async function getGitTransportAuth(
   if (profile.readOnly) {
     throw new Error('Tangled: this profile is read-only and cannot push');
   }
-  if (!credentials.token && !credentials.accessJwt && !credentials.refreshJwt) {
+  if (
+    !credentials.token &&
+    !credentials.accessJwt &&
+    !credentials.refreshJwt &&
+    credentials.authSource !== 'tg-cli'
+  ) {
     throw new Error(
       'Tangled: pushing requires an ATProto app password or an existing session'
     );
