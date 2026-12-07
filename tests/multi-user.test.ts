@@ -348,9 +348,6 @@ describe('Multi-user HTTP isolation & admin gating', () => {
 
       // Admin gating on host CLI & SSH endpoints
       expect(
-        (await app.request('/api/auth/github/gh-cli', { headers: { Cookie: cookieB } })).status
-      ).toBe(403);
-      expect(
         (await app.request('/api/auth/tangled/tg-cli', { headers: { Cookie: cookieB } })).status
       ).toBe(403);
       expect(

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, GitCompareArrows, Plus, Server, X } from 'lucide-react';
-import type { AuthUser, GhCliStatus, Profile, ProviderType, TgCliStatus } from '../../shared/types';
+import type { AuthUser, Profile, ProviderType, TgCliStatus } from '../../shared/types';
 import { api, type LocalSshKeyInfo } from '../lib/api';
 import { ProviderIcon } from './ProviderIcon';
 import { Chip, errorMessage } from './profiles/ui';
@@ -38,9 +38,6 @@ export function ProfilesView({
   const [provider, setProvider] = useState<ProviderType>(initialProvider ?? 'github');
   const [localKeys, setLocalKeys] = useState<LocalSshKeyInfo[]>([]);
   const [keysError, setKeysError] = useState<string | null>(null);
-  const [ghStatus, setGhStatus] = useState<GhCliStatus | null>(null);
-  const [ghDetecting, setGhDetecting] = useState(true);
-  const [ghDetectError, setGhDetectError] = useState<string | null>(null);
   const [tgStatus, setTgStatus] = useState<TgCliStatus | null>(null);
   const [tgDetecting, setTgDetecting] = useState(true);
   const [tgDetectError, setTgDetectError] = useState<string | null>(null);
@@ -50,13 +47,11 @@ export function ProfilesView({
     if (initialProvider) setProvider(initialProvider);
   }, [initialProvider]);
 
-  // Detect host-local SSH keys and gh/tg CLIs only for the server admin.
+  // Detect host-local SSH keys and tg CLI only for the server admin.
   useEffect(() => {
     if (!user.isAdmin) {
       setLocalKeys([]);
       setKeysError(null);
-      setGhStatus(null);
-      setGhDetecting(false);
       setTgStatus(null);
       setTgDetecting(false);
       return;
@@ -70,18 +65,6 @@ export function ProfilesView({
         if (!cancelled) setLocalKeys(res.keys);
       } catch (err) {
         if (!cancelled) setKeysError(errorMessage(err));
-      }
-    })();
-
-    void (async () => {
-      setGhDetecting(true);
-      try {
-        const status = await api.detectGhCli();
-        if (!cancelled) setGhStatus(status);
-      } catch (err) {
-        if (!cancelled) setGhDetectError(errorMessage(err));
-      } finally {
-        if (!cancelled) setGhDetecting(false);
       }
     })();
 
@@ -242,7 +225,6 @@ export function ProfilesView({
 
               {provider === 'github' && (
                 <GitHubConnectForm
-                  ghStatus={ghStatus} ghDetecting={ghDetecting} ghDetectError={ghDetectError}
                   localKeys={localKeys} onConnected={handleConnected}
                 />
               )}

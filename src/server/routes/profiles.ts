@@ -6,8 +6,6 @@ import type { CreateProfileInput, ProfileCredentials, UpdateProfileInput } from 
 import { getRequestUser, type AppEnv } from '../auth/middleware.js';
 import type { Db } from '../db.js';
 import {
-  detectGhCli,
-  getGhCliToken,
   pollGitHubDeviceFlow,
   startGitHubDeviceFlow,
 } from '../providers/github.js';
@@ -228,59 +226,6 @@ export function createProfilesRouter(db: Db): Hono<AppEnv> {
   });
 
   // --- GitHub Auth Helpers ---
-
-  app.get('/auth/github/gh-cli', async (c) => {
-    const user = getRequestUser(c);
-    if (!user.isAdmin) {
-      return c.json({ error: 'Host gh CLI access is restricted to the server admin.' }, 403);
-    }
-    const status = await detectGhCli();
-    return c.json(status);
-  });
-
-  app.post('/auth/github/gh-cli/import', async (c) => {
-    const user = getRequestUser(c);
-    if (!user.isAdmin) {
-      return c.json({ error: 'Host gh CLI import is restricted to the server admin.' }, 403);
-    }
-    const body = (await c.req.json().catch(() => ({}))) as {
-      name?: string;
-      transport?: 'https' | 'ssh';
-      sshKeyPath?: string;
-    };
-    try {
-      const { token, username, avatarUrl } = await getGhCliToken();
-      const created = db.createProfile(
-        {
-          name: body.name?.trim() || `GitHub (${username})`,
-          provider: 'github',
-          username,
-          transport: body.transport ?? 'https',
-          sshKeyPath: body.sshKeyPath?.trim() || undefined,
-          readOnly: false,
-        },
-        { token },
-        user.id
-      );
-      const updated =
-        db.updateProfile(
-          created.id,
-          {
-            avatarUrl: avatarUrl ?? null,
-            lastVerifiedAt: new Date().toISOString(),
-            lastError: null,
-          },
-          undefined,
-          user.id
-        ) ?? created;
-      return c.json({ profile: updated }, 201);
-    } catch (err) {
-      return c.json(
-        { error: err instanceof Error ? err.message : 'Failed to import token from gh CLI.' },
-        400
-      );
-    }
-  });
 
   app.post('/auth/github/device/start', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { clientId?: string };

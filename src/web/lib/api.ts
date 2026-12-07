@@ -5,7 +5,6 @@ import type {
   CompareResponse,
   CreateProfileInput,
   DriftCheckResult,
-  GhCliStatus,
   GitHubDeviceFlowPoll,
   GitHubDeviceFlowStart,
   NotificationRecord,
@@ -124,12 +123,6 @@ export const api = {
     ),
 
   // GitHub auth helpers
-  detectGhCli: () => request<GhCliStatus>('/api/auth/github/gh-cli'),
-  importGhCli: (input?: { name?: string; transport?: 'https' | 'ssh'; sshKeyPath?: string }) =>
-    request<{ profile: Profile }>('/api/auth/github/gh-cli/import', {
-      method: 'POST',
-      body: JSON.stringify(input ?? {}),
-    }),
   startGitHubDeviceFlow: (clientId?: string) =>
     request<GitHubDeviceFlowStart>('/api/auth/github/device/start', {
       method: 'POST',

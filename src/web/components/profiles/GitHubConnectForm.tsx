@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
-  BadgeCheck, CheckCircle2, ExternalLink as ExternalLinkIcon, Eye, Loader2, LogIn, ShieldCheck, Terminal,
+  CheckCircle2, ExternalLink as ExternalLinkIcon, Eye, Loader2, LogIn, ShieldCheck,
 } from 'lucide-react';
 import type {
-  CreateProfileInput, GhCliStatus, GitHubDeviceFlowPoll, GitHubDeviceFlowStart, TransportMode,
+  CreateProfileInput, GitHubDeviceFlowPoll, GitHubDeviceFlowStart, TransportMode,
 } from '../../../shared/types';
 import { api, type LocalSshKeyInfo } from '../../lib/api';
 import {
-  CommandBox, CopyButton, ExternalLink, FormError, OptionCard, SecretField, SubmitButton, TextField,
+  CopyButton, ExternalLink, FormError, OptionCard, SecretField, SubmitButton, TextField,
   TransportPicker, errorMessage, formatCountdown, useCreateProfile,
 } from './ui';
 
-type GitHubMode = 'gh' | 'pat' | 'oauth' | 'public';
+type GitHubMode = 'pat' | 'oauth' | 'public';
 
 interface DeviceState extends GitHubDeviceFlowStart {
   status: GitHubDeviceFlowPoll['status'];
@@ -20,26 +20,19 @@ interface DeviceState extends GitHubDeviceFlowStart {
 }
 
 const MODES: Array<{ value: GitHubMode; title: string; description: string }> = [
-  { value: 'gh', title: 'gh CLI', description: 'Import an existing login' },
   { value: 'pat', title: 'Access token', description: 'Paste a personal access token' },
   { value: 'oauth', title: 'Device flow', description: 'Authorize in the browser' },
   { value: 'public', title: 'Public only', description: 'Read-only, no token' },
 ];
 
-/** GitHub connection panel: gh CLI import, PAT, OAuth device flow, or read-only public. */
-export function GitHubConnectForm({ ghStatus, ghDetecting, ghDetectError, localKeys, onConnected }: {
-  ghStatus: GhCliStatus | null;
-  ghDetecting: boolean;
-  ghDetectError: string | null;
+/** GitHub connection panel: PAT, OAuth device flow, or read-only public. */
+export function GitHubConnectForm({ localKeys, onConnected }: {
   localKeys: LocalSshKeyInfo[];
   onConnected: (message: string) => Promise<void>;
 }) {
   const [mode, setMode] = useState<GitHubMode>('pat');
-  const [modeTouched, setModeTouched] = useState(false);
   const [transport, setTransport] = useState<TransportMode>('https');
   const [sshKeyPath, setSshKeyPath] = useState('');
-  const [ghName, setGhName] = useState('');
-  const [ghBusy, setGhBusy] = useState(false);
   const [patName, setPatName] = useState('');
   const [patToken, setPatToken] = useState('');
   const [patBaseUrl, setPatBaseUrl] = useState('');
@@ -56,16 +49,10 @@ export function GitHubConnectForm({ ghStatus, ghDetecting, ghDetectError, localK
   const savedTokenRef = useRef<string | null>(null);
   const { busy, error: formError, setError: setFormError, create } = useCreateProfile(onConnected);
 
-  const ghDetected = Boolean(ghStatus?.available && ghStatus?.authenticated);
   const sshPath = transport === 'ssh' ? sshKeyPath || undefined : undefined;
   const pickTransport = {
     transport, onTransportChange: setTransport, sshKeyPath, onSshKeyPathChange: setSshKeyPath, localKeys,
   };
-
-  // Auto-select the gh CLI tab when a logged-in CLI is found, until the user picks.
-  useEffect(() => {
-    if (!modeTouched && ghDetected) setMode('gh');
-  }, [ghDetected, modeTouched]);
 
   useEffect(() => {
     if (!device || (device.status !== 'pending' && device.status !== 'slow_down')) return;
@@ -144,22 +131,7 @@ export function GitHubConnectForm({ ghStatus, ghDetecting, ghDetectError, localK
 
   function chooseMode(next: GitHubMode) {
     setMode(next);
-    setModeTouched(true);
     setFormError(null);
-  }
-
-  async function handleGhImport() {
-    setGhBusy(true);
-    setFormError(null);
-    try {
-      const res = await api.importGhCli({ name: ghName.trim() || undefined, transport, sshKeyPath: sshPath });
-      await onConnected(`Imported ${res.profile.name} from the gh CLI.`);
-      setGhName('');
-    } catch (err) {
-      setFormError(errorMessage(err));
-    } finally {
-      setGhBusy(false);
-    }
   }
 
   async function handlePatSubmit(e: FormEvent) {
@@ -212,76 +184,19 @@ export function GitHubConnectForm({ ghStatus, ghDetecting, ghDetectError, localK
   return (
     <div className="space-y-4">
       <p className="text-[12.5px] leading-relaxed text-[var(--fg-secondary)]">
-        Connect a GitHub account by importing an existing <code>gh</code> login, pasting a token,
-        authorizing with a browser code, or inspecting public repositories with no credentials.
+        Connect a GitHub account by pasting a personal access token, authorizing with a browser
+        code, or inspecting public repositories with no credentials.
       </p>
 
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-        {MODES.map((option) => {
-          const highlighted = option.value === 'gh' && ghDetected;
-          return (
-            <OptionCard
-              key={option.value} active={mode === option.value} highlighted={highlighted} title={option.title}
-              description={highlighted && mode !== option.value ? 'Detected on this machine' : option.description}
-              onClick={() => chooseMode(option.value)}
-            />
-          );
-        })}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+        {MODES.map((option) => (
+          <OptionCard
+            key={option.value} active={mode === option.value} title={option.title}
+            description={option.description}
+            onClick={() => chooseMode(option.value)}
+          />
+        ))}
       </div>
-
-      {mode === 'gh' && (
-        <div className="space-y-3">
-          {ghDetecting ? (
-            <p className="flex items-center gap-1.5 text-[12.5px] text-[var(--fg-muted)]">
-              <Loader2 size={13} className="animate-spin" />
-              Checking for the GitHub CLI…
-            </p>
-          ) : ghStatus?.available && ghStatus.authenticated ? (
-            <>
-              <div className="flex flex-wrap items-center gap-2 rounded-[7px] border px-3 py-2
-                border-[var(--success-border)] bg-[var(--success-soft)]">
-                <BadgeCheck size={15} className="shrink-0 text-[var(--success)]" />
-                <span className="text-[12.5px] text-[var(--fg-secondary)]">
-                  Detected an authenticated gh CLI session
-                </span>
-                {ghStatus.username && (
-                  <span className="font-mono text-[12.5px] font-medium text-[var(--success)]">
-                    @{ghStatus.username}
-                  </span>
-                )}
-              </div>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <TextField id="gh-name" label="Profile label" hint="Optional. Defaults to GitHub (username)."
-                  value={ghName} onChange={setGhName}
-                  placeholder={ghStatus.username ? `GitHub (${ghStatus.username})` : 'GitHub'} />
-                <TransportPicker {...pickTransport} />
-              </div>
-              <SubmitButton type="button" onClick={() => void handleGhImport()} busy={ghBusy}
-                busyLabel="Importing…" label="Import from gh CLI" icon={<Terminal size={14} />} />
-            </>
-          ) : (
-            <>
-              <div className="space-y-2">
-                <p className="text-[12.5px] text-[var(--fg-secondary)]">
-                  The GitHub CLI is {ghStatus?.available ? 'installed but not logged in' : 'not installed'}
-                  {ghDetectError ? ` (detection failed: ${ghDetectError})` : ''}. Run this exact command,
-                  then return here:
-                </p>
-                <CommandBox command="gh auth login" label="Copy gh auth login command" />
-                {!ghStatus?.available && (
-                  <p className="text-[12px] text-[var(--fg-muted)]">
-                    Install it from <ExternalLink href="https://cli.github.com/">cli.github.com</ExternalLink>{' '}
-                    or use an access token instead.
-                  </p>
-                )}
-              </div>
-              <button type="button" onClick={() => chooseMode('pat')} className="gs-btn gs-btn-sm">
-                Use an access token instead
-              </button>
-            </>
-          )}
-        </div>
-      )}
 
       {mode === 'pat' && (
         <form onSubmit={(e) => void handlePatSubmit(e)} className="space-y-3">

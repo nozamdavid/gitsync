@@ -310,13 +310,6 @@ export interface SyncEvent {
   run?: SyncRun;
 }
 
-export interface GhCliStatus {
-  available: boolean;
-  authenticated: boolean;
-  username?: string;
-  host?: string;
-}
-
 export interface TgCliAccount {
   did: string;
   handle: string;

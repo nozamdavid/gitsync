@@ -1,7 +1,4 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import type {
-  GhCliStatus,
   GitHubDeviceFlowPoll,
   GitHubDeviceFlowStart,
   Profile,
@@ -15,8 +12,6 @@ import type {
   VerifyAuthResult,
 } from './types.js';
 import type { BranchRef } from '../../shared/types.js';
-
-const execFileAsync = promisify(execFile);
 
 const DEFAULT_API_BASE = 'https://api.github.com';
 const DEFAULT_GITHUB_BASE = 'https://github.com';
@@ -377,71 +372,6 @@ export const githubProvider: GitProvider = {
     return { auth };
   },
 };
-
-// ---------- GitHub CLI (gh) helpers ----------
-
-/** Detect whether the GitHub CLI is installed and authenticated. */
-export async function detectGhCli(): Promise<GhCliStatus> {
-  try {
-    const { stdout } = await execFileAsync('gh', ['auth', 'status'], {
-      timeout: 10_000,
-    });
-    // `gh auth status` exits 0 when logged in.
-    const hostMatch = stdout.match(/Logged in to ([^\s]+) account/);
-    let username: string | undefined;
-    try {
-      const { stdout: loginOut } = await execFileAsync('gh', ['api', 'user', '--jq', '.login'], {
-        timeout: 10_000,
-      });
-      username = loginOut.trim() || undefined;
-    } catch {
-      username = undefined;
-    }
-    return { available: true, authenticated: true, username, host: hostMatch?.[1] };
-  } catch (err) {
-    const error = err as { code?: string | number; stdout?: string; message?: string };
-    if (error.code === 'ENOENT') {
-      return { available: false, authenticated: false };
-    }
-    // gh is installed but errored (not logged in, or status check failed).
-    if (typeof error.stdout === 'string' && /not logged in/i.test(error.stdout)) {
-      return { available: true, authenticated: false };
-    }
-    // Non-zero exit may still mean "installed but unauthenticated" for gh.
-    return { available: true, authenticated: false };
-  }
-}
-
-/** Get a token from the GitHub CLI, verified against the GitHub API. */
-export async function getGhCliToken(): Promise<{
-  token: string;
-  username: string;
-  avatarUrl?: string;
-}> {
-  let token: string;
-  try {
-    const { stdout } = await execFileAsync('gh', ['auth', 'token'], { timeout: 10_000 });
-    token = stdout.trim();
-  } catch (err) {
-    const error = err as { code?: string | number };
-    if (error.code === 'ENOENT') {
-      throw new Error('GitHub CLI (gh) is not installed');
-    }
-    throw new Error('GitHub CLI is not authenticated (run `gh auth login` first)');
-  }
-  if (!token) {
-    throw new Error('GitHub CLI returned an empty token');
-  }
-  const response = await apiRequest(DEFAULT_API_BASE, '/user', { token });
-  if (!response.ok) {
-    throw new Error(`GitHub CLI token failed verification (${response.status})`);
-  }
-  const user = response.body as { login?: string; avatar_url?: string };
-  if (!user.login) {
-    throw new Error('GitHub /user response missing login');
-  }
-  return { token, username: user.login, avatarUrl: user.avatar_url };
-}
 
 /** Start a GitHub OAuth device flow. */
 export async function startGitHubDeviceFlow(
